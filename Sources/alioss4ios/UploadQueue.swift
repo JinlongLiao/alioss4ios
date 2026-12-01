@@ -48,35 +48,60 @@ struct UploadRecord: Codable, Identifiable {
     }
 }
 
-/// 使用单个执行者串行处理队列；切换页面不影响任务，进程重启后从已落盘分片恢复。
+/// 并行处理不同文件，同一远端目标串行写入；切换页面不影响任务，进程重启后从已落盘分片恢复。
 @MainActor
 @Observable
 final class UploadQueue {
     static let shared = UploadQueue()
 
     private(set) var records: [UploadRecord] = []
-    private(set) var lastCompleted: UploadRecord?
+    /// 本次运行确认完成的 ID，用于合并刷新；载入旧历史不会触发刷新。
+    private(set) var completedUploadIDs: Set<UUID> = []
     private(set) var notice: String?
-    private(set) var activeID: UUID?
+    /// 已持久化为运行状态且尚未收尾的文件任务。
+    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    /// 调整并发数只影响后续调度，已经开始的文件继续完成。
+    private(set) var concurrency: Int
+    private let preferences: UserDefaults
     private(set) var discardingIDs: Set<UUID> = []
 
-    /// 当前文件的发送量只用于 UI，服务端确认后才会写入上传历史。
-    private var inFlightBytes = 0
-    private var inFlightRequestID: UUID?
+    /// 每文件跟踪当前请求及速度采样，服务端确认分片后才写上传历史。
+    private struct TransferProgress {
+        var requestID: UUID?
+        var requestBytes = 0
+        var sampleBytes = 0
+        var sampleTime = ProcessInfo.processInfo.systemUptime
+        var bytesPerSecond = 0
+    }
+
+    private var transferProgress: [UUID: TransferProgress] = [:]
+
+    /// 无进度回调时停止展示旧速度，避免把等待响应或暂存显示为持续发送。
+    func uploadBytesPerSecond(for id: UUID) -> Int {
+        guard let progress = transferProgress[id],
+              ProcessInfo.processInfo.systemUptime - progress.sampleTime < 2.5 else { return 0 }
+        return progress.bytesPerSecond
+    }
+
+    /// 立即尝试使用新增名额，降低并发时自然等待正在上传的文件。
+    func setUploadConcurrency(_ value: Int) {
+        concurrency = min(3, max(1, value))
+        preferences.set(concurrency, forKey: "uploadConcurrency")
+        scheduleNextUpload()
+    }
 
     /// 限制未确认字节的显示范围，避免回调超出文件大小或提前显示完成。
     func displayedUploadBytes(for record: UploadRecord) -> Int {
         if record.status == .completed { return max(1, record.size) }
         let confirmed = record.uploadedBytes
-        guard record.id == activeID, record.status == .running else { return confirmed }
-        return confirmed + min(inFlightBytes, max(0, record.size - confirmed - 1))
+        guard record.status == .running, let progress = transferProgress[record.id] else { return confirmed }
+        return confirmed + min(progress.requestBytes, max(0, record.size - confirmed - 1))
     }
 
     private var loaded = false
-    private var activeTask: Task<Void, Never>?
     #if os(iOS)
     /// 仅为已开始的传输持有系统后台执行许可。
-    private var backgroundUploadTask: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundUploadTasks: [UUID: UIBackgroundTaskIdentifier] = [:]
     /// 首次调度先接收上一进程的系统回执，再从最新历史选择待运行任务。
     private var recoveringSystemUploads = false
     private var recoveredSystemUploads = false
@@ -89,9 +114,12 @@ final class UploadQueue {
         journal: URL = URL.applicationSupportDirectory
             .appending(path: "alioss4ios", directoryHint: .isDirectory)
             .appending(path: "uploads.json"),
+        preferences: UserDefaults = .standard,
         makeStorage: @escaping (StorageProfile) -> any MultipartStorage = { $0.makeStorage() }
     ) {
         self.journal = journal
+        self.preferences = preferences
+        concurrency = min(3, max(1, preferences.object(forKey: "uploadConcurrency") as? Int ?? 3))
         self.makeStorage = makeStorage
     }
 
@@ -118,7 +146,7 @@ final class UploadQueue {
         loadUploadHistory()
         guard let record = records.first(where: { $0.id == recordID }),
               (record.status == .paused || record.status == .queued), !discardingIDs.contains(recordID),
-              activeID != recordID,
+              activeTasks[recordID] == nil,
               record.uploadID == uploadID, record.uploadedBytes < record.size,
               receipt.number == record.parts.count + 1, !receipt.etag.isEmpty else { return }
         editUploadRecord(recordID) { $0.parts.append(receipt) }
@@ -128,13 +156,10 @@ final class UploadQueue {
     func recordRecoveredSingleUpload(recordID: UUID) {
         loadUploadHistory()
         guard let record = records.first(where: { $0.id == recordID }),
-              (record.status == .paused || record.status == .queued), activeID != recordID,
+              (record.status == .paused || record.status == .queued), activeTasks[recordID] == nil,
               !discardingIDs.contains(recordID),
               record.uploadID == nil, record.size < record.partSize else { return }
-        if editUploadRecord(recordID, { $0.status = .completed; $0.message = "" }) {
-            queuedProfiles[recordID] = nil
-            lastCompleted = record
-        }
+        if markUploadCompleted(recordID) { queuedProfiles[recordID] = nil }
     }
 
     /// 解析本地文件时记录书签和源文件属性，写入历史后才允许调度。
@@ -181,8 +206,8 @@ final class UploadQueue {
 
     /// 待执行任务可立即暂停。运行中任务要等当前请求收尾，迟到的已确认分片仍可保存。
     func pauseUpload(_ record: UploadRecord) {
-        if activeID == record.id {
-            activeTask?.cancel()
+        if let task = activeTasks[record.id] {
+            task.cancel()
         } else if records.first(where: { $0.id == record.id })?.status == .queued,
                   editUploadRecord(record.id, { $0.status = .paused }) {
             queuedProfiles[record.id] = nil
@@ -192,7 +217,7 @@ final class UploadQueue {
     /// 以队列的当前记录为准，防止界面旧快照使已完成任务重新排队。
     func resumeUpload(_ record: UploadRecord, profile: StorageProfile?, confirmOverwrite: Bool = false) {
         guard let current = records.first(where: { $0.id == record.id }),
-              activeID != current.id, !discardingIDs.contains(current.id),
+              activeTasks[current.id] == nil, !discardingIDs.contains(current.id),
               current.status == .paused || current.status == .failed else { return }
         guard let profile, current.matchesProfile(profile) else {
             notice = appText("原账号或连接设置已变更，无法继续上传。")
@@ -213,7 +238,7 @@ final class UploadQueue {
     func discardUpload(_ record: UploadRecord, profile: StorageProfile?) async {
         guard let current = records.first(where: { $0.id == record.id }),
               current.status == .failed || current.status == .paused,
-              activeID != current.id, discardingIDs.insert(current.id).inserted else { return }
+              activeTasks[current.id] == nil, discardingIDs.insert(current.id).inserted else { return }
         defer { discardingIDs.remove(current.id) }
         do {
             if let uploadID = current.uploadID {
@@ -240,6 +265,7 @@ final class UploadQueue {
         guard loaded else { return }
         do {
             try saveUploadHistory(records.filter { $0.status != .completed && $0.status != .discarded })
+            completedUploadIDs.removeAll()
         } catch {
             notice = appText("无法清理本地上传历史。")
         }
@@ -253,18 +279,18 @@ final class UploadQueue {
 
     /// 准备分片和合并对象需要应用执行时间。交由系统传输的分片在许可到期后继续。
     private func beginBackgroundUploadExecution(for id: UUID) {
-        backgroundUploadTask = UIApplication.shared.beginBackgroundTask(withName: "Object upload") { [weak self] in
-            guard let self, self.activeID == id else { return }
-            if !BackgroundPartTransfer.shared.hasInFlightPart { self.activeTask?.cancel() }
-            self.endBackgroundUploadExecution()
+        guard backgroundUploadTasks[id] == nil else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Object upload") { [weak self] in
+            guard let self, let upload = self.activeTasks[id] else { return }
+            if !BackgroundPartTransfer.shared.hasInFlightPart(for: id) { upload.cancel() }
+            self.endBackgroundUploadExecution(for: id)
         }
+        if task != .invalid { backgroundUploadTasks[id] = task }
     }
 
     /// 正常收尾和系统到期共享同一个幂等释放入口。
-    private func endBackgroundUploadExecution() {
-        guard backgroundUploadTask != .invalid else { return }
-        let task = backgroundUploadTask
-        backgroundUploadTask = .invalid
+    private func endBackgroundUploadExecution(for id: UUID) {
+        guard let task = backgroundUploadTasks.removeValue(forKey: id) else { return }
         UIApplication.shared.endBackgroundTask(task)
     }
     #endif
@@ -286,25 +312,30 @@ final class UploadQueue {
             return
         }
         #endif
-        guard activeTask == nil,
-              let record = records.first(where: { $0.status == .queued }),
-              let profile = queuedProfiles[record.id] else { return }
-        guard editUploadRecord(record.id, { $0.status = .running }) else { return }
-        queuedProfiles[record.id] = nil
-        activeID = record.id
-        activeTask = Task {
-            #if os(iOS)
-            beginBackgroundUploadExecution(for: record.id)
-            #endif
-            defer {
+        while activeTasks.count < concurrency {
+            // 相同对象路径只分配给一个文件，避免并发写入同一远端目标。
+            guard let record = records.first(where: { candidate in
+                candidate.status == .queued && !records.contains {
+                    activeTasks[$0.id] != nil && $0.provider == candidate.provider
+                        && $0.target.bucket.name == candidate.target.bucket.name && $0.target.key == candidate.target.key
+                }
+            }), let profile = queuedProfiles[record.id] else { return }
+            guard editUploadRecord(record.id, { $0.status = .running }) else { return }
+            queuedProfiles[record.id] = nil
+            activeTasks[record.id] = Task {
                 #if os(iOS)
-                endBackgroundUploadExecution()
+                beginBackgroundUploadExecution(for: record.id)
                 #endif
-                activeTask = nil
-                activeID = nil
-                scheduleNextUpload()
+                defer {
+                    #if os(iOS)
+                    endBackgroundUploadExecution(for: record.id)
+                    #endif
+                    transferProgress[record.id] = nil
+                    activeTasks[record.id] = nil
+                    scheduleNextUpload()
+                }
+                await transferUpload(record, storage: makeStorage(profile))
             }
-            await transferUpload(record, storage: makeStorage(profile))
         }
     }
 
@@ -322,9 +353,7 @@ final class UploadQueue {
             } else {
                 try await transferUploadParts(record, file: file, storage: storage)
             }
-            if editUploadRecord(record.id, { $0.status = .completed; $0.message = "" }) {
-                lastCompleted = record
-            }
+            markUploadCompleted(record.id)
         } catch {
             let interrupted = Task.isCancelled
             let description: String
@@ -341,6 +370,14 @@ final class UploadQueue {
         }
     }
 
+    /// 先持久化成功，再通知界面刷新受影响的目录。
+    @discardableResult
+    private func markUploadCompleted(_ id: UUID) -> Bool {
+        guard editUploadRecord(id, { $0.status = .completed; $0.message = "" }) else { return false }
+        completedUploadIDs.insert(id)
+        return true
+    }
+
     /// 小文件从同一份暂存文件发送，Mac OSS 走账号 SDK，后台会话仍使用签名请求。
     private func transferSingleUpload(storage: any MultipartStorage, record: UploadRecord, file: URL) async throws {
         guard let signer = storage as? any BackgroundUploadSigning else {
@@ -354,19 +391,15 @@ final class UploadQueue {
         try validateSource(file, record: record)
         #if os(macOS)
         if let oss = storage as? OssStorage {
-            let requestID = UUID()
-            inFlightRequestID = requestID
-            defer {
-                inFlightRequestID = nil
-                inFlightBytes = 0
-            }
+            let requestID = beginUploadProgress(for: record.id)
+            defer { endUploadProgress(for: record.id) }
             let length = record.size
             try await oss.uploadFileWithAccount(
                 bucket: record.target.bucket, key: record.target.key, file: staged, allowsOverwrite: allowsOverwrite
             ) {
                 [weak self] sent in
                 Task { @MainActor in
-                    self?.updateSentUploadBytes(sent, limit: length, requestID: requestID)
+                    self?.updateSentUploadBytes(sent, limit: length, recordID: record.id, requestID: requestID)
                 }
             }
             return
@@ -398,6 +431,12 @@ final class UploadQueue {
             }
         }
 
+        #if os(macOS)
+        // SDK 每次创建 Client 都会另开 URLSession，同一文件的分片复用连接。
+        let ossClient = (storage as? OssStorage)?.makeClient(target.bucket)
+        #else
+        let ossClient: AlibabaCloudOSS.Client? = nil
+        #endif
         var receipts = record.parts
         var offset = record.uploadedBytes
         while offset < record.size {
@@ -410,7 +449,7 @@ final class UploadQueue {
             try Task.checkCancellation()
             let number = receipts.count + 1
             let receipt = try await transferUploadPart(
-                storage: storage, record: record, uploadID: uploadID, file: partFile, number: number
+                storage: storage, record: record, uploadID: uploadID, file: partFile, number: number, ossClient: ossClient
             )
             receipts.append(receipt)
             guard editUploadRecord(record.id, { $0.parts = receipts }) else {
@@ -426,25 +465,22 @@ final class UploadQueue {
 
     /// 使用当前上传会话发送一片，只接受带 ETag 的成功响应。
     private func transferUploadPart(
-        storage: any MultipartStorage, record: UploadRecord, uploadID: String, file: URL, number: Int
+        storage: any MultipartStorage, record: UploadRecord, uploadID: String, file: URL, number: Int,
+        ossClient: AlibabaCloudOSS.Client?
     ) async throws -> UploadPartReceipt {
         #if os(macOS)
         // Mac 的 OSS 分片与整文件一样使用当前账号签名，继续任务时沿用已保存的上传 ID。
         if let oss = storage as? OssStorage {
-            let requestID = UUID()
-            inFlightRequestID = requestID
-            defer {
-                inFlightRequestID = nil
-                inFlightBytes = 0
-            }
+            let requestID = beginUploadProgress(for: record.id)
+            defer { endUploadProgress(for: record.id) }
             let length = record.partSize
             let progress = ProgressClosure { [weak self] _, sent, _ in
                 Task { @MainActor in
-                    self?.updateSentUploadBytes(sent, limit: length, requestID: requestID)
+                    self?.updateSentUploadBytes(sent, limit: length, recordID: record.id, requestID: requestID)
                 }
             }
             return try await oss.uploadPartWithAccount(
-                target: record.target, uploadID: uploadID, file: file, number: number, progress: progress
+                target: record.target, uploadID: uploadID, file: file, number: number, client: ossClient, progress: progress
             )
         }
         #endif
@@ -464,41 +500,64 @@ final class UploadQueue {
         from file: URL, request: URLRequest, record: UploadRecord, uploadID: String? = nil, number: Int? = nil
     ) async throws -> String? {
         try Task.checkCancellation()
-        let requestID = UUID()
-        inFlightRequestID = requestID
-        defer {
-            inFlightRequestID = nil
-            inFlightBytes = 0
-        }
+        var requestID = beginUploadProgress(for: record.id)
+        defer { endUploadProgress(for: record.id) }
         let length = number == nil ? record.size : record.partSize
         #if os(iOS)
         do {
             let etag = try await BackgroundPartTransfer.shared.uploadPart(
                 from: file, request: request, part: .init(recordID: record.id, uploadID: uploadID, number: number)
-            ) { [weak self] bytesSent in
-                self?.updateSentUploadBytes(bytesSent, limit: length, requestID: requestID)
+            ) { [weak self, requestID] bytesSent in
+                self?.updateSentUploadBytes(bytesSent, limit: length, recordID: record.id, requestID: requestID)
             }
-            if backgroundUploadTask == .invalid { beginBackgroundUploadExecution(for: record.id) }
+            beginBackgroundUploadExecution(for: record.id)
             return etag
         } catch let error as URLError where error.code == .unknown {
             // 同一分片可重传，直接 PUT 继续使用原防覆盖签名。
             try Task.checkCancellation()
-            inFlightBytes = 0
-            if backgroundUploadTask == .invalid { beginBackgroundUploadExecution(for: record.id) }
+            endUploadProgress(for: record.id)
+            requestID = beginUploadProgress(for: record.id)
+            beginBackgroundUploadExecution(for: record.id)
         }
         #endif
-        let response = try await ObjectTransfer.uploadSignedFile(file, with: request) { [weak self] bytesSent in
+        let response = try await ObjectTransfer.uploadSignedFile(file, with: request) { [weak self, requestID] bytesSent in
             Task { @MainActor in
-                self?.updateSentUploadBytes(bytesSent, limit: length, requestID: requestID)
+                self?.updateSentUploadBytes(bytesSent, limit: length, recordID: record.id, requestID: requestID)
             }
         }
         return response.value(forHTTPHeaderField: "ETag")
     }
 
-    /// 忽略已取消或已完成请求的迟到回调，避免覆盖下一文件的显示进度。
-    private func updateSentUploadBytes(_ bytesSent: Int64, limit: Int, requestID: UUID) {
-        guard inFlightRequestID == requestID else { return }
-        inFlightBytes = min(limit, max(0, Int(clamping: bytesSent)))
+    /// 开始新请求时清零请求进度，保留同一文件跨分片的速度采样。
+    private func beginUploadProgress(for id: UUID) -> UUID {
+        let requestID = UUID()
+        var progress = transferProgress[id] ?? TransferProgress()
+        progress.requestID = requestID
+        transferProgress[id] = progress
+        return requestID
+    }
+
+    /// 请求结束后拒绝迟到回调，已确认字节由上传记录推进。
+    private func endUploadProgress(for id: UUID) {
+        transferProgress[id]?.requestID = nil
+        transferProgress[id]?.requestBytes = 0
+    }
+
+    /// 用单调时钟统计新增网络字节，旧请求和落后的回调不影响当前请求。
+    private func updateSentUploadBytes(_ bytesSent: Int64, limit: Int, recordID: UUID, requestID: UUID) {
+        guard var progress = transferProgress[recordID], progress.requestID == requestID else { return }
+        let sent = min(limit, max(0, Int(clamping: bytesSent)))
+        guard sent > progress.requestBytes else { return }
+        progress.sampleBytes += sent - progress.requestBytes
+        progress.requestBytes = sent
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - progress.sampleTime
+        if elapsed >= 0.5 {
+            progress.bytesPerSecond = Int(Double(progress.sampleBytes) / elapsed)
+            progress.sampleBytes = 0
+            progress.sampleTime = now
+        }
+        transferProgress[recordID] = progress
     }
 
     /// 检查源文件类型、长度及修改时间，避免继续上传已经换内容的源文件。

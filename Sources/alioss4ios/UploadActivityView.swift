@@ -7,6 +7,7 @@ import SwiftUI
 struct UploadActivityView: View {
     @Environment(UploadQueue.self) private var uploadQueue
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @State private var pendingDiscard: UploadRecord?
     /// 保存待确认的任务，确认时显示完整远端路径。
     @State private var pendingOverwrite: UploadRecord?
@@ -15,6 +16,12 @@ struct UploadActivityView: View {
     var body: some View {
         NavigationStack {
             List {
+                Picker(appText("并行上传数"), selection: Binding(
+                    get: { uploadQueue.concurrency },
+                    set: { uploadQueue.setUploadConcurrency($0) }
+                )) {
+                    ForEach(1...3, id: \.self) { count in Text(count.formatted()).tag(count) }
+                }
                 if let notice = uploadQueue.notice {
                     Text(appText(notice)).foregroundStyle(.red)
                 }
@@ -31,6 +38,13 @@ struct UploadActivityView: View {
                             )
                         }
                         Text(appText(record.status.label)).font(.caption)
+                        if record.status == .running {
+                            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                let rate = uploadQueue.uploadBytesPerSecond(for: record.id)
+                                Text(String(format: appText("上传速度：%@"), formatUploadSpeed(rate, locale: locale)))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         if !record.message.isEmpty {
                             Text(appText(record.message)).foregroundStyle(.red)
                         }
@@ -125,4 +139,19 @@ private extension UploadRecord.Status {
         case .discarded: "已放弃"
         }
     }
+}
+
+/// 将字节每秒按 1024 进位，始终显示每秒速率并遵循界面语言的小数格式。
+func formatUploadSpeed(_ bytesPerSecond: Int, locale: Locale) -> String {
+    let bytes = max(0, bytesPerSecond)
+    let divisor: Int
+    let unit: String
+    switch bytes {
+    case (1 << 30)...: (divisor, unit) = (1 << 30, "GiB/s")
+    case (1 << 20)...: (divisor, unit) = (1 << 20, "MiB/s")
+    case (1 << 10)...: (divisor, unit) = (1 << 10, "KiB/s")
+    default: (divisor, unit) = (1, "B/s")
+    }
+    let value = Double(bytes) / Double(divisor)
+    return value.formatted(.number.locale(locale).grouping(.never).precision(.fractionLength(0...1))) + " " + unit
 }

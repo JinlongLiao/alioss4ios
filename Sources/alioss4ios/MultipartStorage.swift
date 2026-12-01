@@ -63,11 +63,12 @@ extension OssStorage: BackgroundUploadSigning {
         try await uploadPartWithAccount(target: target, uploadID: uploadID, file: file, number: number, progress: nil)
     }
 
-    /// 使用账号签名发送文件分片，可选回调仅报告传输进度，断点以返回的 ETag 为准。
+    /// 使用账号签名发送文件分片。传入同一客户端时复用 HTTP 会话，断点以返回的 ETag 为准。
     func uploadPartWithAccount(
-        target: UploadTarget, uploadID: String, file: URL, number: Int, progress: ProgressClosure?
+        target: UploadTarget, uploadID: String, file: URL, number: Int,
+        client: AlibabaCloudOSS.Client? = nil, progress: ProgressClosure?
     ) async throws -> UploadPartReceipt {
-        let output = try await makeClient(target.bucket).uploadPart(AlibabaCloudOSS.UploadPartRequest(
+        let output = try await (client ?? makeClient(target.bucket)).uploadPart(AlibabaCloudOSS.UploadPartRequest(
             bucket: target.bucket.name, key: target.key, partNumber: number, uploadId: uploadID, body: .file(file),
             progress: progress
         ))

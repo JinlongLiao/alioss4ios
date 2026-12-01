@@ -10,6 +10,21 @@ final class ObjectMutationTests: XCTestCase {
     private let bucket = StorageBucket(name: "example-bucket")
     private let directory = StorageObject(key: "src/", isDirectory: true)
 
+    /// 批量移动保留原始 key，任一选中目录与目标冲突时拒绝整批。
+    func testBatchMovePreservesRelativeKeysAndRejectsOverlap() throws {
+        let items = [
+            StorageObject(key: "origin/a.txt", isDirectory: false),
+            StorageObject(key: "origin/folder/", isDirectory: true)
+        ]
+        XCTAssertEqual(
+            try ObjectMutations.planBatchMove(items, sourcePrefix: "origin/", destination: "target//"),
+            ["target//a.txt", "target//folder/"]
+        )
+        for destination in ["origin", "origin/folder/child"] {
+            XCTAssertThrowsError(try ObjectMutations.planBatchMove(items, sourcePrefix: "origin/", destination: destination))
+        }
+    }
+
     func testMoveCapturesPagesBeforeWritingAndStopsBeforeDeleteOnCopyFailure() async throws {
         let storage = RecordingStorage(failCopy: "src/z")
         do {

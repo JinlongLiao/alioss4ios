@@ -5,7 +5,7 @@
 import Foundation
 import UIKit
 
-/// 每次仅向系统交接队列正在处理的一个分片。应用只在收到 ETag 后推进断点。
+/// 每个运行中的文件可向系统交接一个请求。应用只在收到 ETag 后推进断点。
 @MainActor
 final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
     static let shared = BackgroundPartTransfer()
@@ -18,9 +18,10 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
         let number: Int?
     }
 
-    private var pending: (
-        id: UUID, task: URLSessionUploadTask, result: CheckedContinuation<String, Error>, progress: (Int64) -> Void
-    )?
+    // 按文件保留独立的取消句柄及回执，系统回调再核对 URLSession 任务编号。
+    private var pending: [UUID: (
+        requestID: UUID, task: URLSessionUploadTask, result: CheckedContinuation<String, Error>, progress: (Int64) -> Void
+    )] = [:]
     private var recoveringTaskIDs: Set<Int> = []
     /// 枚举系统任务时回调可先到达，暂存已结束的 ID，避免等待已交付的回调。
     private var finishedBeforeRecovery: Set<Int> = []
@@ -37,7 +38,7 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
         return URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
     }()
 
-    var hasInFlightPart: Bool { pending != nil }
+    func hasInFlightPart(for id: UUID) -> Bool { pending[id] != nil }
 
     /// 队列在把任务标记为运行前调用，保证迟到回执先更新已确认分片。
     func recoverExistingUploads() async {
@@ -64,17 +65,18 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
     ) async throws -> String {
         let taskDescription = try JSONEncoder().encode(part).base64EncodedString()
         try Task.checkCancellation()
-        let id = UUID()
+        let id = part.recordID
+        let requestID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
                 let task = session.uploadTask(with: request, fromFile: file)
                 task.taskDescription = taskDescription
-                pending = (id, task, result, progress)
+                pending[id] = (requestID, task, result, progress)
                 task.resume()
             }
         } onCancel: {
             Task { @MainActor in
-                if self.pending?.id == id { self.pending?.task.cancel() }
+                if self.pending[id]?.requestID == requestID { self.pending[id]?.task.cancel() }
             }
         }
     }
@@ -91,7 +93,7 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
         totalBytesSent: Int64, totalBytesExpectedToSend: Int64
     ) {
         MainActor.assumeIsolated {
-            guard let pending, pending.task.taskIdentifier == task.taskIdentifier else { return }
+            guard let pending = pending.values.first(where: { $0.task.taskIdentifier == task.taskIdentifier }) else { return }
             pending.progress(totalBytesSent)
         }
     }
@@ -114,9 +116,8 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
             } else {
                 result = .failure(BrowserError.message(appText("服务未确认后台分片完成。")))
             }
-            if let pending, pending.task.taskIdentifier == task.taskIdentifier {
-                self.pending = nil
-                pending.result.resume(with: result)
+            if let id = pending.first(where: { $0.value.task.taskIdentifier == task.taskIdentifier })?.key {
+                pending.removeValue(forKey: id)?.result.resume(with: result)
             } else if case let .success(etag) = result,
                       let description = task.taskDescription, let data = Data(base64Encoded: description),
                       let part = try? JSONDecoder().decode(Part.self, from: data) {

@@ -19,6 +19,24 @@ struct ObjectMutationFailure: LocalizedError {
 
 /// 使用目录快照规划递归写入，防止边分页边删除造成漏项。
 enum ObjectMutations {
+    /// 保留当前目录下的字节级相对 key，写入前排除任何选中目录是目的地祖先的情况。
+    static func planBatchMove(
+        _ items: [StorageObject], sourcePrefix: String, destination: String
+    ) throws -> [String] {
+        let target = destination.isEmpty || destination.hasSuffix("/") ? destination : destination + "/"
+        guard !target.utf8.elementsEqual(sourcePrefix.utf8), !items.contains(where: {
+            $0.isDirectory && target.utf8.starts(with: $0.key.utf8)
+        }) else {
+            throw BrowserError.message(appText("目标不能是当前目录或选中文件夹的子目录。"))
+        }
+        return try items.map { item in
+            guard item.key.utf8.starts(with: sourcePrefix.utf8), item.key.utf8.count > sourcePrefix.utf8.count else {
+                throw BrowserError.message(appText("选中的对象已不在当前目录，请刷新。"))
+            }
+            return target + String(decoding: item.key.utf8.dropFirst(sourcePrefix.utf8.count), as: UTF8.self)
+        }
+    }
+
     /// 完整读取源前缀并验证目标后按顺序执行。复制未确认或任务取消时保留源对象。
     static func mutateObjects(
         storage: any ObjectStorage,

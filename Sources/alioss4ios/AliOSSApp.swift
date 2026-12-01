@@ -35,7 +35,9 @@ struct AliOSSApp: App {
     var body: some Scene {
         #if os(macOS)
         Window("", id: "browser") {
-            appContent.frame(minWidth: 360, minHeight: 420)
+            appContent
+                .frame(minWidth: 360, minHeight: 420)
+                .background(MacBrowserReopenAction(applicationDelegate: applicationDelegate))
         }
         .commands {
             MacApplicationCommands(
@@ -95,8 +97,25 @@ private struct MacApplicationCommands: Commands {
     }
 }
 
+/// 主窗口初次显示时，把 SwiftUI 场景动作绑定到进程级 Dock 重开事件。
+private struct MacBrowserReopenAction: View {
+    @Environment(\.openWindow) private var openWindow
+    let applicationDelegate: MacApplicationDelegate
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onAppear {
+                applicationDelegate.reopenBrowser = { [openWindow] in openWindow(id: "browser") }
+            }
+    }
+}
+
 /// 文件窗口关闭后保留应用级任务。用户退出应用后从断点记录继续。
 private final class MacApplicationDelegate: NSObject, NSApplicationDelegate {
+    /// 窗口关闭后仍可调用的 SwiftUI 主窗口场景动作。
+    var reopenBrowser: (@MainActor () -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotificationCenter.default.addObserver(
             self, selector: #selector(languagePreferenceChanged(_:)),
@@ -105,6 +124,15 @@ private final class MacApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Dock 或 Finder 激活无可见窗口的进程时打开现有主窗口场景。
+    /// 有可见或最小化窗口时交还 AppKit 处理，避免重复打开。
+    /// - SeeAlso: https://developer.apple.com/documentation/appkit/nsapplicationdelegate/applicationshouldhandlereopen(_:hasvisiblewindows:)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard !hasVisibleWindows, let reopenBrowser else { return true }
+        reopenBrowser()
+        return false
+    }
 
     /// SwiftUI 缓存系统菜单标题。在应用语言改变后刷新已经生成的菜单项。
     @objc private func languagePreferenceChanged(_ notification: Notification) {
@@ -169,6 +197,13 @@ private struct BrowserView: View {
     @State private var pendingUploadDestination: (account: StorageProfile, bucket: StorageBucket, prefix: String)?
     @State private var showsDirectoryEditor = false
     @State private var directoryName = ""
+    /// 仅保存本目录已加载对象的稳定 ID；页面分页追加时保留选择。
+    @State private var selectingObjects = false
+    @State private var selectedObjectIDs: Set<Data> = []
+    @State private var batchDeleteItems: [StorageObject] = []
+    @State private var batchMoveItems: [StorageObject] = []
+    @State private var batchDestination = ""
+    @State private var batchResult: String?
     @State private var pendingDelete: StorageObject?
     @State private var pendingMove: StorageObject?
     @State private var mutationTask: Task<Void, Never>?
@@ -264,6 +299,41 @@ private struct BrowserView: View {
                 mutateObject(item, destination: destination)
             }
         }
+        .confirmationDialog(
+            appText("批量删除"),
+            isPresented: Binding(
+                get: { !batchDeleteItems.isEmpty },
+                set: { if !$0 { batchDeleteItems = [] } }
+            ),
+            titleVisibility: .visible,
+            presenting: batchDeleteItems
+        ) { items in
+            Button(appText("删除"), role: .destructive) { mutateSelection(items, destination: nil) }
+        } message: { items in
+            Text(String(format: appText("删除选中的 %d 项。文件夹内的对象也将删除。"), items.count))
+        }
+        .alert(appText("批量移动"), isPresented: Binding(
+            get: { !batchMoveItems.isEmpty },
+            set: { if !$0 { batchMoveItems = [] } }
+        ), presenting: batchMoveItems) { items in
+            TextField(appText("同 Bucket 的目标目录"), text: $batchDestination)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+            Button(appText("确认移动")) { mutateSelection(items, destination: batchDestination) }
+            Button(appText("取消"), role: .cancel) {}
+        } message: { items in
+            Text(String(format: appText("移动选中的 %d 项，保留原名称。目标留空表示 Bucket 根目录。"), items.count))
+        }
+        .alert(appText("批量操作结果"), isPresented: Binding(
+            get: { batchResult != nil },
+            set: { if !$0 { batchResult = nil } }
+        ), presenting: batchResult) { _ in
+            Button(appText("关闭"), role: .cancel) {}
+        } message: { result in
+            Text(result)
+        }
         .quickLookPreview($previewURL)
         .sheet(item: $HTMLPreviewDocument) { HTMLPreviewView(HTML: $0) }
         .sheet(item: $textPreview) { TextPreviewView(preview: $0) }
@@ -276,12 +346,24 @@ private struct BrowserView: View {
             loadVault()
             uploadQueue.loadUploadHistory()
         }
-        .onChange(of: uploadQueue.lastCompleted?.id) { _, _ in
-            if let job = uploadQueue.lastCompleted, job.profileID == profile?.id,
-               job.target.bucket == selectedBucket, job.target.key.utf8.starts(with: prefix.utf8) {
+        .onChange(of: uploadQueue.completedUploadIDs) { previous, current in
+            let finished = current.subtracting(previous)
+            let jobs = uploadQueue.records.filter { finished.contains($0.id) }
+            let refresh = jobs.contains {
+                $0.profileID == profile?.id && $0.target.bucket == selectedBucket
+                    && $0.target.key.utf8.starts(with: prefix.utf8)
+            }
+            var affectedProfiles = Set(jobs.map(\.profileID))
+            if refresh, let profile {
+                affectedProfiles.remove(profile.id)
                 refreshDirectoryFromNetwork()
-            } else if let job = uploadQueue.lastCompleted {
-                Task { await DirectoryCache.shared.invalidate(profile: job.profileID) }
+            }
+            if !affectedProfiles.isEmpty {
+                Task {
+                    for profileID in affectedProfiles {
+                        await DirectoryCache.shared.invalidate(profile: profileID)
+                    }
+                }
             }
         }
         .sheet(isPresented: $showsUploads) {
@@ -606,6 +688,9 @@ private struct BrowserView: View {
                     .controlSize(.small)
                     .disabled(mutationTask != nil)
             }
+            if !objects.isEmpty || selectingObjects {
+                objectSelectionBar
+            }
             HStack(spacing: 9) {
                 if !prefix.isEmpty {
                     Button(appText("上一级"), systemImage: "arrow.up.left") { openParentDirectory() }
@@ -785,25 +870,78 @@ private struct BrowserView: View {
         }
     }
 
+    /// 宽屏和窄屏共用操作入口。全选只选中当前已加载的项目。
+    private var objectSelectionBar: some View {
+        HStack {
+            Button(appText(selectingObjects ? "取消" : "多选")) {
+                selectingObjects.toggle()
+                selectedObjectIDs.removeAll()
+            }
+            .disabled(mutationTask != nil)
+            if selectingObjects {
+                let items = objects.filter { selectedObjectIDs.contains($0.id) }
+                Text(String(format: appText("已选 %d 项"), items.count)).font(.caption)
+                Spacer(minLength: 4)
+                Menu(appText("批量操作")) {
+                    Button(appText("全选已加载项")) { selectedObjectIDs = Set(objects.map(\.id)) }
+                    Button(appText("批量移动")) {
+                        batchDestination = prefix
+                        batchMoveItems = items
+                    }
+                    .disabled(items.isEmpty)
+                    Button(appText("批量删除"), role: .destructive) { batchDeleteItems = items }
+                        .disabled(items.isEmpty)
+                }
+                .disabled(mutationTask != nil)
+            }
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+    }
+
+    /// 多选时点按只切换选择，普通模式保留原来的预览和路径导航。
+    private func openOrSelectObject(_ item: StorageObject) {
+        if selectingObjects {
+            if !selectedObjectIDs.insert(item.id).inserted { selectedObjectIDs.remove(item.id) }
+        } else if item.isDirectory {
+            openObjectDirectory(item)
+        } else {
+            previewObject(item)
+        }
+    }
+
+    /// 两种列表布局使用同样的选中标记。
+    @ViewBuilder
+    private func selectedObjectIndicator(_ item: StorageObject) -> some View {
+        if selectingObjects {
+            Image(systemName: selectedObjectIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+        }
+    }
+
     /// 紧凑卡片将次要操作集中到菜单，iPhone 仍可显示两列。
     private func objectCard(_ item: StorageObject) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                if item.isDirectory { openObjectDirectory(item) } else { previewObject(item) }
+                openOrSelectObject(item)
             } label: {
                 HStack {
                     StorageItemIcon(item: item.isDirectory ? .folder : .file(item.name))
                     Text(item.name).lineLimit(2)
+                    Spacer(minLength: 0)
+                    selectedObjectIndicator(item)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedObjectIDs.contains(item.id) ? .isSelected : [])
             HStack {
                 if let details = objectDetails(item) {
                     Text(details).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer()
-                objectActions(item)
+                if !selectingObjects { objectActions(item) }
             }
         }
         .buttonStyle(.borderless)
@@ -831,7 +969,7 @@ private struct BrowserView: View {
     private func objectRow(_ item: StorageObject) -> some View {
         HStack(spacing: 10) {
             Button {
-                if item.isDirectory { openObjectDirectory(item) } else { previewObject(item) }
+                openOrSelectObject(item)
             } label: {
                 HStack(spacing: 10) {
                     StorageItemIcon(item: item.isDirectory ? .folder : .file(item.name))
@@ -842,12 +980,14 @@ private struct BrowserView: View {
                         }
                     }
                     Spacer(minLength: 0)
+                    selectedObjectIndicator(item)
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            objectActions(item)
+            .accessibilityAddTraits(selectedObjectIDs.contains(item.id) ? .isSelected : [])
+            if !selectingObjects { objectActions(item) }
         }
     }
 
@@ -1110,6 +1250,10 @@ private struct BrowserView: View {
         mediaPreview = nil
         pendingDelete = nil
         pendingMove = nil
+        selectingObjects = false
+        selectedObjectIDs.removeAll()
+        batchDeleteItems = []
+        batchMoveItems = []
         requestedPage = nil
         automaticallyRequestedPages.removeAll()
         showsLinkOptions = false
@@ -1323,6 +1467,45 @@ private struct BrowserView: View {
             if confirmDestructiveOperations { pendingDelete = item } else { mutateObject(item, destination: nil) }
         }
         .disabled(mutationTask != nil)
+    }
+
+    /// 使用确认时的路由和对象快照。已完成项保留，首个失败项及未处理项由用户核对。
+    private func mutateSelection(_ items: [StorageObject], destination: String?) {
+        guard let storage, let profile, let selectedBucket, mutationTask == nil, !items.isEmpty else { return }
+        let generation = refreshID
+        let sourcePrefix = prefix
+        let destinations: [String]?
+        do {
+            destinations = try destination.map {
+                try ObjectMutations.planBatchMove(items, sourcePrefix: sourcePrefix, destination: $0)
+            }
+        } catch {
+            batchResult = error.localizedDescription
+            return
+        }
+        selectingObjects = false
+        selectedObjectIDs.removeAll()
+        mutationTask = Task {
+            defer { mutationTask = nil }
+            var completed = 0
+            var failure: String?
+            for (index, item) in items.enumerated() {
+                do {
+                    try Task.checkCancellation()
+                    _ = try await ObjectMutations.mutateObjects(
+                        storage: storage, bucket: selectedBucket, source: item, destination: destinations?[index]
+                    )
+                    completed += 1
+                } catch {
+                    failure = String(format: appText("在 %@ 停止。%@"), item.key, error.localizedDescription)
+                    break
+                }
+            }
+            await DirectoryCache.shared.invalidate(profile: profile.id)
+            if generation == refreshID { reloadDirectory() }
+            let summary = String(format: appText("已完成 %d/%d 项。"), completed, items.count)
+            batchResult = failure.map { summary + " " + $0 } ?? summary
+        }
     }
 
     /// 捕获用户确认时的目标和路由，导航期间只在原目录仍可见时刷新。

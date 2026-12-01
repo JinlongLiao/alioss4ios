@@ -38,7 +38,6 @@ final class UploadQueueTests: XCTestCase {
         // 设置或文件页切换期间，界面可能仍持有恢复前的记录。
         restarted.resumeUpload(restored, profile: profile)
         XCTAssertEqual(restarted.records.first?.status, .completed)
-        XCTAssertNil(restarted.activeID)
 
         let events = await storage.events
         XCTAssertEqual(events, ["begin", "part:1", "part:2", "part:2", "complete"])
@@ -57,6 +56,52 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(rejected.uploadID, restored.uploadID)
         let eventsAfterRejection = await storage.events
         XCTAssertEqual(eventsAfterRejection, events)
+    }
+
+    /// 在字节、KiB、MiB 与 GiB 边界切换上传网速的显示单位。
+    func testUploadSpeedUsesBinaryRateUnits() {
+        let examples = [
+            (0, "0 B/s"), (1023, "1023 B/s"), (1024, "1 KiB/s"),
+            (1 << 20, "1 MiB/s"), (50_960_794, "48.6 MiB/s"), (1 << 30, "1 GiB/s")
+        ]
+        for (bytes, expected) in examples {
+            XCTAssertEqual(formatUploadSpeed(bytes, locale: Locale(identifier: "en_US")), expected)
+        }
+    }
+
+    /// 默认占用三个名额，第三个名额可在提高设置后立即用于排队文件。
+    @MainActor
+    func testUploadConcurrencyControlsQueuedFiles() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "alioss4ios.upload-tests." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let queue = UploadQueue(journal: directory.appending(path: "history.json"), preferences: preferences)
+        queue.loadUploadHistory()
+        XCTAssertEqual(queue.concurrency, 3)
+        queue.setUploadConcurrency(1)
+        let files = try (1...4).map { index in
+            let file = directory.appending(path: "file-\(index)")
+            try Data().write(to: file)
+            return file
+        }
+        queue.enqueueUploadFiles(
+            files, profile: StorageProfile(name: "Test", region: "cn-hangzhou"),
+            bucket: StorageBucket(name: "bucket"), prefix: ""
+        )
+        XCTAssertEqual(queue.records.map(\.status), [.running, .queued, .queued, .queued])
+        queue.setUploadConcurrency(3)
+        XCTAssertEqual(queue.records.map(\.status), [.running, .running, .running, .queued])
+        queue.setUploadConcurrency(1)
+        XCTAssertEqual(queue.records.map(\.status), [.running, .running, .running, .queued])
+        XCTAssertEqual(UploadQueue(preferences: preferences).concurrency, 1)
+        queue.records.forEach { queue.pauseUpload($0) }
+        for _ in 0..<100 where queue.records.contains(where: { $0.status == .running }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(queue.records.map(\.status), [.paused, .paused, .paused, .paused])
     }
 
     /// 重启时只接受当前会话的下一片，重复和旧会话回调不得增加进度。

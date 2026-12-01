@@ -322,3 +322,21 @@
 "覆盖远端文件？" = "Overwrite the remote file?";
 "覆盖上传" = "Upload and Overwrite";
 "继续覆盖上传" = "Resume Overwrite Upload";
+
+"并行上传数" = "Concurrent uploads";
+"上传速度：%@" = "Upload speed: %@";
+
+"多选" = "Select";
+"已选 %d 项" = "%d selected";
+"批量操作" = "Batch actions";
+"全选已加载项" = "Select loaded items";
+"批量移动" = "Move selected";
+"批量删除" = "Delete selected";
+"同 Bucket 的目标目录" = "Destination directory in this bucket";
+"删除选中的 %d 项。文件夹内的对象也将删除。" = "Delete %d selected items, including objects inside selected folders.";
+"移动选中的 %d 项，保留原名称。目标留空表示 Bucket 根目录。" = "Move %d selected items and keep their names. Leave the destination empty for the bucket root.";
+"批量操作结果" = "Batch results";
+"在 %@ 停止。%@" = "Stopped at %@. %@";
+"已完成 %d/%d 项。" = "Completed %d of %d items.";
+"目标不能是当前目录或选中文件夹的子目录。" = "Choose a different directory outside the selected folders.";
+"选中的对象已不在当前目录，请刷新。" = "A selected item is no longer in this directory. Refresh and try again.";
