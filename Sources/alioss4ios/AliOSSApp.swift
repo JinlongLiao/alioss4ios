@@ -236,6 +236,7 @@ private struct BrowserView: View {
     @State private var previewURL: URL?
     @State private var HTMLPreviewDocument: HTMLPreview?
     @State private var textPreview: TextPreview?
+    @State private var propertiesObject: StorageObject?
     @State private var mediaPreview: MediaPreview?
     @State private var previewDirectory: URL?
     @State private var previewTask: Task<Void, Never>?
@@ -337,6 +338,11 @@ private struct BrowserView: View {
         .quickLookPreview($previewURL)
         .sheet(item: $HTMLPreviewDocument) { HTMLPreviewView(HTML: $0) }
         .sheet(item: $textPreview) { TextPreviewView(preview: $0) }
+        .sheet(item: $propertiesObject) { item in
+            if let storage, let selectedBucket {
+                ObjectPropertiesView(storage: storage, bucket: selectedBucket, key: item.key)
+            }
+        }
         .sheet(item: $mediaPreview) { MediaPreviewView(preview: $0) }
         .onChange(of: previewURL) { _, newValue in
             if newValue == nil { removePreviewDirectory() }
@@ -1004,6 +1010,7 @@ private struct BrowserView: View {
     private func objectActions(_ item: StorageObject) -> some View {
         Menu {
             if !item.isDirectory {
+                Button(appText("文件信息"), systemImage: "info.circle") { propertiesObject = item }
                 Button(appText("下载"), systemImage: "arrow.down.to.line") { saveObject(item) }
                     .disabled(downloadTask != nil)
                 Button(appText("生成下载链接"), systemImage: "link") { openLinkOptions(item) }
@@ -1250,6 +1257,7 @@ private struct BrowserView: View {
         mediaPreview = nil
         pendingDelete = nil
         pendingMove = nil
+        propertiesObject = nil
         selectingObjects = false
         selectedObjectIDs.removeAll()
         batchDeleteItems = []
@@ -1689,7 +1697,8 @@ private struct BrowserView: View {
                     textPreview = TextPreview(
                         id: previewID, name: item.name, target: "\(selectedBucket.name)/\(item.key)",
                         text: decoded?.text ?? text, markdown: type == .markdown,
-                        etag: etag, replace: replace, usesOSS: storage is OssStorage
+                        etag: etag, replace: replace, usesOSS: storage is OssStorage,
+                        properties: ObjectPropertiesView(storage: storage, bucket: selectedBucket, key: item.key)
                     )
                     return
                 }

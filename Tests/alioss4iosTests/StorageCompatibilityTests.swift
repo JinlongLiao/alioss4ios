@@ -9,6 +9,13 @@ import XCTest
 
 /// 使用占位凭据验证输入边界和本地 SDK 签名，无需访问真实 Bucket。
 final class StorageCompatibilityTests: XCTestCase {
+    /// 自定义元数据拒绝重复键，并保留值中的等号。
+    func testObjectPropertiesCustomMetadataParser() {
+        XCTAssertEqual(parseCustomObjectProperties("owner=team\ntoken=a=b"), ["owner": "team", "token": "a=b"])
+        XCTAssertNil(parseCustomObjectProperties("owner=one\nOwner=two"))
+        XCTAssertNil(parseCustomObjectProperties("bad key=value"))
+    }
+
     func testProfileRejectsAmbiguousOrInsecureEndpoint() throws {
         var profile = makeProfile(provider: .s3)
         for invalid in ["http://example.com", "https://a@example.com", "https://example.com?x=1"] {
@@ -83,6 +90,23 @@ final class StorageCompatibilityTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: file) }
         XCTAssertEqual(try Data(contentsOf: file), png)
+    }
+
+    /// 经 SDK 传输层核对同名复制的条件与保留属性，并验证启用 ACL 时不能编辑。
+    func testS3ObjectPropertiesConditionalCopyAndReadonlyACL() async throws {
+        let bucket = StorageBucket(name: "example-bucket")
+        let readonly = S3Storage(profile: makeProfile(provider: .s3),
+                                 httpClient: S3PropertiesFixture(ownership: "ObjectWriter"))
+        let readonlySnapshot = try await readonly.objectProperties(bucket: bucket, key: "object.txt")
+        XCTAssertFalse(readonlySnapshot.canEdit)
+        let writable = S3Storage(profile: makeProfile(provider: .s3),
+                                 httpClient: S3PropertiesFixture(ownership: "BucketOwnerEnforced"))
+        let snapshot = try await writable.objectProperties(bucket: bucket, key: "object.txt")
+        XCTAssertTrue(snapshot.canEdit)
+        try await writable.updateObjectProperties(
+            bucket: bucket, key: "object.txt", baseline: snapshot, fields: ["content-type": "text/plain"],
+            custom: snapshot.custom.merging(["new": "value"]) { _, new in new }
+        )
     }
 
     /// 服务端拒绝已变化的对象时，客户端仍携带原始 ETag 且抛出失败。
@@ -463,6 +487,39 @@ private struct TextReplacementFixture: HTTPClient {
             )
         }
         return HTTPResponse(headers: Headers(["ETag": "\"updated-tag\""]), statusCode: .ok)
+    }
+}
+
+/// S3 属性请求的传输替身，校验真正序列化出的头。
+private struct S3PropertiesFixture: HTTPClient {
+    let ownership: String
+    private let etag = "\"sample\""
+
+    func send(request: HTTPRequest) async throws -> HTTPResponse {
+        switch request.method.rawValue.uppercased() {
+        case "HEAD":
+            return HTTPResponse(headers: Headers([
+                "ETag": etag, "Content-Length": "4", "x-amz-meta-original": "kept",
+                "x-amz-storage-class": "STANDARD_IA", "x-amz-server-side-encryption": "AES256",
+                "x-amz-website-redirect-location": "/previous"
+            ]), statusCode: .ok)
+        case "GET":
+            let xml = "<OwnershipControls><Rule><ObjectOwnership>\(ownership)</ObjectOwnership></Rule></OwnershipControls>"
+            return HTTPResponse(body: .data(Data(xml.utf8)), statusCode: .ok)
+        default:
+            XCTAssertEqual(ownership, "BucketOwnerEnforced")
+            XCTAssertEqual(request.method.rawValue.uppercased(), "PUT")
+            XCTAssertEqual(request.headers.value(for: "If-Match"), etag)
+            XCTAssertEqual(request.headers.value(for: "x-amz-copy-source-if-match"), etag)
+            XCTAssertEqual(request.headers.value(for: "x-amz-metadata-directive"), "REPLACE")
+            XCTAssertEqual(request.headers.value(for: "x-amz-storage-class"), "STANDARD_IA")
+            XCTAssertEqual(request.headers.value(for: "x-amz-server-side-encryption"), "AES256")
+            XCTAssertEqual(request.headers.value(for: "x-amz-website-redirect-location"), "/previous")
+            XCTAssertEqual(request.headers.value(for: "x-amz-meta-original"), "kept")
+            XCTAssertEqual(request.headers.value(for: "x-amz-meta-new"), "value")
+            return HTTPResponse(body: .data(Data("<CopyObjectResult><ETag>\(etag)</ETag></CopyObjectResult>".utf8)),
+                                statusCode: .ok)
+        }
     }
 }
 

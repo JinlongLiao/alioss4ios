@@ -151,11 +151,13 @@ struct TextPreview: Identifiable {
     let etag: String?
     let replace: ((String, String) async throws -> String?)?
     let usesOSS: Bool
+    let properties: ObjectPropertiesView
 }
 
 struct TextPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showsSource = false
+    @State private var showsProperties = false
     @State private var currentText: String
     @State private var currentETag: String?
     @State private var draft: String?
@@ -240,6 +242,7 @@ struct TextPreviewView: View {
                         if preview.markdown {
                             Button(appText(showsSource ? "预览" : "源码")) { showsSource.toggle() }
                         }
+                        Button(appText("文件信息"), systemImage: "info.circle") { showsProperties = true }
                         Button(appText("编辑")) {
                             if preview.replace == nil {
                                 errorMessage = appText("文本无法使用原编码无损保存。")
@@ -261,6 +264,7 @@ struct TextPreviewView: View {
             }
         }
         .frame(minWidth: 300, minHeight: 390)
+        .sheet(isPresented: $showsProperties) { preview.properties }
         .interactiveDismissDisabled(draft != nil || saving)
     }
 

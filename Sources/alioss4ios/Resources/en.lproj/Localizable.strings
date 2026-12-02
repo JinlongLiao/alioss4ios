@@ -340,3 +340,15 @@
 "已完成 %d/%d 项。" = "Completed %d of %d items.";
 "目标不能是当前目录或选中文件夹的子目录。" = "Choose a different directory outside the selected folders.";
 "选中的对象已不在当前目录，请刷新。" = "A selected item is no longer in this directory. Refresh and try again.";
+"文件信息" = "File information";
+"下载响应头" = "Download headers";
+"自定义元数据" = "Custom metadata";
+"每行一个键=值" = "One key=value per line";
+"无法读取文件信息" = "Could not read file information";
+"请检查重复键或响应头中的非法字符。" = "Check duplicate keys and invalid header characters.";
+"保存" = "Save";
+"文件信息已变化，请重新打开后编辑" = "File information changed. Reopen to edit.";
+"服务端未确认元数据更新" = "The server did not confirm the metadata update.";
+"自定义元数据键无效或重复" = "Invalid or duplicate custom metadata key";
+"响应头不能含控制字符" = "Header values cannot contain control characters";
+"此对象不支持编辑元数据" = "Metadata editing is unavailable for this object";

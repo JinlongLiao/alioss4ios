@@ -49,6 +49,21 @@ struct StoragePage: Codable {
     let next: String?
 }
 
+/// 文件信息来自元数据请求，响应头按大小写无关的名称存储。
+struct ObjectProperties {
+    static let editableHeaders = ["content-type", "content-encoding", "cache-control",
+                                  "content-disposition", "content-language", "expires"]
+    let headers: [String: String]
+    let custom: [String: String]
+    let acl: String?
+    var s3CopyAllowed = false
+
+    var canEdit: Bool {
+        textEditETag(headers["etag"]) != nil &&
+            (s3CopyAllowed || (acl != nil && headers["x-oss-storage-class"] != nil))
+    }
+}
+
 /// 浏览界面所用的最小存储契约，OSS 和 S3 分别由供应商 SDK 实现。
 protocol ObjectStorage {
     func listBuckets() async throws -> [StorageBucket]
@@ -57,6 +72,10 @@ protocol ObjectStorage {
     ) async throws -> StoragePage
     func readPreviewChunks(
         bucket: StorageBucket, key: String, maximumLength: Int, receive: (Data) throws -> Void
+    ) async throws
+    func objectProperties(bucket: StorageBucket, key: String) async throws -> ObjectProperties
+    func updateObjectProperties(
+        bucket: StorageBucket, key: String, baseline: ObjectProperties, fields: [String: String], custom: [String: String]
     ) async throws
     func textObjectETag(bucket: StorageBucket, key: String) async throws -> String?
     func replaceTextObject(bucket: StorageBucket, key: String, etag: String, content: Data) async throws -> String?
@@ -97,6 +116,16 @@ extension ObjectStorage {
             try? FileManager.default.removeItem(at: file)
             throw error
         }
+    }
+
+    func objectProperties(bucket: StorageBucket, key: String) async throws -> ObjectProperties {
+        throw BrowserError.message(appText("无法读取文件信息"))
+    }
+
+    func updateObjectProperties(
+        bucket: StorageBucket, key: String, baseline: ObjectProperties, fields: [String: String], custom: [String: String]
+    ) async throws {
+        throw BrowserError.message(appText("此对象不支持编辑元数据"))
     }
 
     func textObjectETag(bucket: StorageBucket, key: String) async throws -> String? { nil }
@@ -199,6 +228,52 @@ struct OssStorage: ObjectStorage, MultipartStorage {
         }
     }
 
+    /// HEAD 使用原始编码。ACL 读取权限不足时仍可查看响应头。
+    func objectProperties(bucket: StorageBucket, key: String) async throws -> ObjectProperties {
+        let client = makeClient(bucket)
+        let head = try await client.headObject(.init(
+            bucket: bucket.name, key: key, commonProp: .init(headers: ["Accept-Encoding": "identity"])
+        ))
+        let acl = try? await client.getObjectAcl(.init(bucket: bucket.name, key: key))
+        let headers = (head.commonProp.headers ?? [:]).reduce(into: [String: String]()) {
+            $0[$1.key.lowercased()] = $1.value
+        }
+        return ObjectProperties(headers: headers, custom: head.metadata ?? [:],
+                                acl: acl?.accessControlPolicy?.accessControlList?.grant)
+    }
+
+    /// 同名条件复制仅替换元数据，并带回 ACL、存储类型和加密参数。
+    /// - SeeAlso: https://www.alibabacloud.com/help/en/oss/developer-reference/copyobject
+    func updateObjectProperties(
+        bucket: StorageBucket, key: String, baseline: ObjectProperties, fields: [String: String], custom: [String: String]
+    ) async throws {
+        let client = makeClient(bucket)
+        let latest = try await objectProperties(bucket: bucket, key: key)
+        let retained = ObjectProperties.editableHeaders + ["etag", "last-modified", "x-oss-version-id",
+            "x-oss-storage-class", "x-oss-server-side-encryption", "x-oss-server-side-data-encryption",
+            "x-oss-server-side-encryption-key-id", "content-md5"]
+        guard baseline.canEdit, latest.canEdit, retained.allSatisfy({ latest.headers[$0] == baseline.headers[$0] }),
+              latest.acl == baseline.acl, latest.custom == baseline.custom else {
+            throw BrowserError.message(appText("文件信息已变化，请重新打开后编辑"))
+        }
+        let result = try await client.copyObject(CopyObjectRequest(
+            bucket: bucket.name, key: key, sourceBucket: bucket.name, sourceKey: key,
+            copySourceIfMatch: latest.headers["etag"], metadataDirective: "REPLACE",
+            serverSideEncryption: latest.headers["x-oss-server-side-encryption"],
+            serverSideDataEncryption: latest.headers["x-oss-server-side-data-encryption"],
+            serverSideEncryptionKeyId: latest.headers["x-oss-server-side-encryption-key-id"],
+            objectAcl: latest.acl, storageClass: latest.headers["x-oss-storage-class"], taggingDirective: "Copy",
+            cacheControl: fields["cache-control"], contentDisposition: fields["content-disposition"],
+            contentEncoding: fields["content-encoding"], expires: fields["expires"],
+            contentType: fields["content-type"], metadata: custom,
+            commonProp: .init(headers: fields["content-language"].map { ["Content-Language": $0] } ?? [:])
+        ))
+        guard result.etag?.isEmpty == false else {
+            throw BrowserError.message(appText("服务端未确认元数据更新"))
+        }
+        await DirectoryCache.shared.invalidate(profile: profile.id)
+    }
+
     /// 版本补取使用同一 Bucket 路由和账号。
     func textObjectETag(bucket: StorageBucket, key: String) async throws -> String? {
         try await makeClient(bucket).headObject(HeadObjectRequest(
@@ -226,7 +301,10 @@ struct OssStorage: ObjectStorage, MultipartStorage {
             serverSideDataEncryption: head.serverSideDataEncryption,
             serverSideEncryptionKeyId: head.serverSideEncryptionKeyId, storageClass: head.storageClass,
             cacheControl: head.cacheControl, contentDisposition: head.contentDisposition,
-            expires: head.expires, contentType: head.contentType, metadata: head.metadata, body: .data(content)
+            expires: head.expires, contentType: head.contentType, metadata: head.metadata, body: .data(content),
+            commonProp: .init(headers: (head.commonProp.headers ?? [:]).filter {
+                $0.key.caseInsensitiveCompare("Content-Language") == .orderedSame
+            })
         ))
         return textEditETag(updated.etag)
     }

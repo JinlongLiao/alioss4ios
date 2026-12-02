@@ -97,6 +97,84 @@ struct S3Storage: ObjectStorage, MultipartStorage {
     }
 
     /// 检查同一对象的当前版本，仅在正文响应没有 ETag 时使用。
+    /// S3 SDK 提供解析后的对象头和用户元数据。
+    func objectProperties(bucket: StorageBucket, key: String) async throws -> ObjectProperties {
+        let client = try makeClient(bucket)
+        let head = try await client.headObject(input: .init(bucket: bucket.name, key: key))
+        let hasSafeCopy = canCopyS3Metadata(head)
+        let aclDisabled = hasSafeCopy ? (try? await s3BucketDisablesACL(client, bucket: bucket)) == true : false
+        return s3Properties(head, canEdit: aclDisabled)
+    }
+
+    /// 构造与登录账号无关的快照，用于显示和保存前比对。
+    private func s3Properties(_ head: HeadObjectOutput, canEdit: Bool) -> ObjectProperties {
+        let headers: [String: String?] = [
+            "etag": head.eTag, "content-length": head.contentLength.map { String($0) },
+            "content-type": head.contentType, "content-encoding": head.contentEncoding,
+            "content-language": head.contentLanguage, "cache-control": head.cacheControl,
+            "content-disposition": head.contentDisposition, "expires": head.expires,
+            "x-amz-storage-class": head.storageClass?.rawValue ?? "STANDARD",
+            "last-modified": head.lastModified?.ISO8601Format(), "x-amz-version-id": head.versionId,
+            "x-amz-website-redirect-location": head.websiteRedirectLocation,
+            "x-amz-server-side-encryption": head.serverSideEncryption?.rawValue
+        ]
+        return ObjectProperties(
+            headers: headers.compactMapValues { $0 }, custom: head.metadata ?? [:], acl: nil, s3CopyAllowed: canEdit
+        )
+    }
+
+    /// 同名复制仅处理单请求可复制且不依赖额外加密上下文或保留策略的对象。
+    private func canCopyS3Metadata(_ head: HeadObjectOutput) -> Bool {
+        guard let size = head.contentLength, size >= 0, size <= 5_000_000_000 else { return false }
+        return textEditETag(head.eTag) != nil && head.sseCustomerAlgorithm == nil && head.ssekmsKeyId == nil
+            && (head.serverSideEncryption == nil || head.serverSideEncryption?.rawValue == "AES256")
+            && head.objectLockMode == nil && head.objectLockLegalHoldStatus == nil && head.objectLockRetainUntilDate == nil
+    }
+
+    /// 同名复制不会继承 ACL，写前必须确认访问权限由 Bucket 管理。
+    private func s3BucketDisablesACL(_ client: S3Client, bucket: StorageBucket) async throws -> Bool {
+        let result = try await client.getBucketOwnershipControls(input: .init(bucket: bucket.name))
+        return result.ownershipControls?.rules?.first?.objectOwnership?.rawValue == "BucketOwnerEnforced"
+    }
+
+    /// 同名复制保留对象正文、存储类型、重定向和可复用的加密设置。源及目标都按 ETag 校验。
+    /// - SeeAlso: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+    func updateObjectProperties(
+        bucket: StorageBucket, key: String, baseline: ObjectProperties, fields: [String: String], custom: [String: String]
+    ) async throws {
+        let client = try makeClient(bucket)
+        guard baseline.canEdit, try await s3BucketDisablesACL(client, bucket: bucket) else {
+            throw BrowserError.message(appText("此对象不支持编辑元数据"))
+        }
+        let head = try await client.headObject(input: .init(bucket: bucket.name, key: key))
+        let latest = s3Properties(head, canEdit: true)
+        guard canCopyS3Metadata(head), latest.headers == baseline.headers, latest.custom == baseline.custom,
+              let etag = textEditETag(head.eTag) else {
+            throw BrowserError.message(appText("文件信息已变化，请重新打开后编辑"))
+        }
+        var request = CopyObjectInput(
+            bucket: bucket.name, copySource: try s3CopySource(bucket: bucket, key: key),
+            copySourceIfMatch: etag, ifMatch: etag, key: key, metadata: custom, metadataDirective: .replace
+        )
+        request.contentType = fields["content-type"]
+        request.contentEncoding = fields["content-encoding"]
+        request.contentLanguage = fields["content-language"]
+        request.contentDisposition = fields["content-disposition"]
+        request.cacheControl = fields["cache-control"]
+        request.expires = fields["expires"]
+        request.storageClass = head.storageClass ?? .standard
+        request.serverSideEncryption = head.serverSideEncryption
+        request.websiteRedirectLocation = head.websiteRedirectLocation
+        request.taggingDirective = .copy
+        request.annotationDirective = .copy
+        try Task.checkCancellation()
+        let output = try await client.copyObject(input: request)
+        guard output.copyObjectResult?.eTag?.isEmpty == false else {
+            throw BrowserError.message(appText("服务端未确认元数据更新"))
+        }
+        await DirectoryCache.shared.invalidate(profile: profile.id)
+    }
+
     func textObjectETag(bucket: StorageBucket, key: String) async throws -> String? {
         try await makeClient(bucket).headObject(input: .init(bucket: bucket.name, key: key)).eTag
     }
@@ -142,14 +220,18 @@ struct S3Storage: ObjectStorage, MultipartStorage {
         ))
     }
 
-    /// 厂商 SDK 校验 HTTP 200 中的错误 XML，目标同名时保留源对象。
-    func copyObject(bucket: StorageBucket, source: StorageObject, destination: String) async throws {
-        let allowed = CharacterSet(
-            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
-        )
-        guard let copySource = (bucket.name + "/" + source.key).addingPercentEncoding(withAllowedCharacters: allowed) else {
+    /// 统一构造 SDK CopyObject 使用的、只编码一次的源路径。
+    private func s3CopySource(bucket: StorageBucket, key: String) throws -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
+        guard let encoded = (bucket.name + "/" + key).addingPercentEncoding(withAllowedCharacters: allowed) else {
             throw BrowserError.message(appText("无法编码源对象路径。"))
         }
+        return encoded
+    }
+
+    /// 厂商 SDK 校验 HTTP 200 中的错误 XML，目标同名时保留源对象。
+    func copyObject(bucket: StorageBucket, source: StorageObject, destination: String) async throws {
+        let copySource = try s3CopySource(bucket: bucket, key: source.key)
         let result = try await makeClient(bucket).copyObject(input: CopyObjectInput(
             bucket: bucket.name, copySource: copySource, copySourceIfMatch: source.etag,
             ifNoneMatch: "*", key: destination
