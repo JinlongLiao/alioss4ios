@@ -79,6 +79,7 @@ protocol ObjectStorage {
     ) async throws
     func textObjectETag(bucket: StorageBucket, key: String) async throws -> String?
     func replaceTextObject(bucket: StorageBucket, key: String, etag: String, content: Data) async throws -> String?
+    func createDirectoryMarker(bucket: StorageBucket, key: String) async throws
     func uploadObject(bucket: StorageBucket, key: String, file: URL) async throws
     func deleteObject(bucket: StorageBucket, key: String, etag: String?) async throws
     func validateNonOverwritingWrites(bucket: StorageBucket) async throws
@@ -132,6 +133,11 @@ extension ObjectStorage {
 
     func replaceTextObject(bucket: StorageBucket, key: String, etag: String, content: Data) async throws -> String? {
         throw BrowserError.message(appText("此存储服务不支持更新文本。"))
+    }
+
+    /// 目录标记写入由供应商实现，确保服务端执行对应的禁止覆盖条件。
+    func createDirectoryMarker(bucket: StorageBucket, key: String) async throws {
+        throw BrowserError.message(appText("此存储服务不支持创建目录。"))
     }
 
     func validateNonOverwritingWrites(bucket: StorageBucket) async throws {}
@@ -309,9 +315,26 @@ struct OssStorage: ObjectStorage, MultipartStorage {
         return textEditETag(updated.etag)
     }
 
+    /// 新建目录直接用账号签名写入零字节标记，版本化 Bucket 按精确 key 检查冲突。
+    /// - SeeAlso: https://www.alibabacloud.com/help/en/oss/developer-reference/putobject
+    func createDirectoryMarker(bucket: StorageBucket, key: String) async throws {
+        do {
+            try await validateUploadDestination(bucket: bucket, key: key)
+            try Task.checkCancellation()
+            _ = try await makeClient(bucket).putObject(PutObjectRequest(
+                bucket: bucket.name, key: key, forbidOverwrite: true, body: .data(Data())
+            ))
+        } catch let error as ServerError {
+            let context = error.code == "FileAlreadyExists"
+                ? appText("同名目录标记已存在。")
+                : appText("写入目录标记失败。")
+            throw ossRequestFailure(error, context: context)
+        }
+    }
+
     /// 先生成带覆盖保护的请求，再从文件上传正文。
     func uploadObject(bucket: StorageBucket, key: String, file: URL) async throws {
-        try await validateNonOverwritingWrites(bucket: bucket)
+        try await validateUploadDestination(bucket: bucket, key: key)
         let request = try await signUpload(bucket: bucket, key: key)
         try Task.checkCancellation()
         try await ObjectTransfer.uploadObject(file, with: request)
@@ -370,6 +393,33 @@ struct OssStorage: ObjectStorage, MultipartStorage {
         }
         try Task.checkCancellation()
         _ = try await client.deleteObject(DeleteObjectRequest(bucket: bucket.name, key: key))
+    }
+
+    /// 版本化 Bucket 忽略防覆盖头，写入前检查当前对象。HEAD 与写入之间仍可能发生并发写入。
+    /// - SeeAlso: https://www.alibabacloud.com/help/en/oss/developer-reference/putobject
+    func validateUploadDestination(bucket: StorageBucket, key: String) async throws {
+        let client = makeClient(bucket)
+        let status: String?
+        do {
+            status = try await client.getBucketVersioning(.init(bucket: bucket.name)).versioningConfiguration?.status
+        } catch let error as ServerError {
+            let context = error.statusCode == 403
+                ? appText("无法读取 Bucket 的版本状态，请检查 oss:GetBucketVersioning 权限。")
+                : appText("无法确认 Bucket 的版本状态。")
+            throw ossRequestFailure(error, context: context)
+        }
+        try await confirmOSSUploadDestination(versioning: status) {
+            do {
+                _ = try await client.headObject(HeadObjectRequest(bucket: bucket.name, key: key))
+                return true
+            } catch let error as ServerError where error.statusCode == 404 &&
+                ["NoSuchKey", "NotFound", "BadErrorResponse"].contains(error.code) {
+                // HEAD 对不存在的对象可能只有状态码。上一步已确认 Bucket 可查询。
+                return false
+            } catch let error as ServerError {
+                throw ossRequestFailure(error, context: appText("无法确认目标对象是否存在。"))
+            }
+        }
     }
 
     /// 一次移动开始前确认 OSS 版本设置。启用或暂停版本控制时，服务端忽略禁止覆盖条件。
@@ -452,8 +502,24 @@ struct OssStorage: ObjectStorage, MultipartStorage {
     }
 }
 
+/// 未启用版本控制时交由写入请求原子防覆盖；两种版本化状态按目标对象判断冲突。
+func confirmOSSUploadDestination(versioning: String?, targetExists: () async throws -> Bool) async throws {
+    guard let versioning, !versioning.isEmpty else { return }
+    guard versioning == "Enabled" || versioning == "Suspended" else {
+        throw BrowserError.message(appText("无法确认 Bucket 的版本状态。"))
+    }
+    if try await targetExists() {
+        throw BrowserError.message(appText("目标对象已存在。"))
+    }
+}
+
 /// 提取 OSS 上传失败的业务错误和请求 ID，供失败任务展示。
 func ossUploadError(_ error: ServerError) -> BrowserError {
-    let details = [appText("上传失败"), "HTTP \(error.statusCode)", error.code, error.message, error.requestId]
+    ossRequestFailure(error, context: appText("上传失败"))
+}
+
+/// 保留服务端错误码和请求 ID，区分写入失败的阶段。
+private func ossRequestFailure(_ error: ServerError, context: String) -> BrowserError {
+    let details = [context, "HTTP \(error.statusCode)", error.code, error.message, error.requestId]
     return .message(details.filter { !$0.isEmpty }.joined(separator: " · "))
 }

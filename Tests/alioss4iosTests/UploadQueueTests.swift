@@ -7,6 +7,31 @@ import XCTest
 
 /// 通过持久化历史复现第二片失败后的进程重启，检查已确认分片不会重传。
 final class UploadQueueTests: XCTestCase {
+    /// Bucket 版本状态不作为重名证据；两种版本化状态只拒绝已存在的目标。
+    func testVersionedOSSUploadChecksExactDestination() async throws {
+        try await confirmOSSUploadDestination(versioning: nil) {
+            XCTFail("An unversioned bucket uses server-side overwrite protection")
+            return true
+        }
+        for status in ["Enabled", "Suspended"] {
+            try await confirmOSSUploadDestination(versioning: status) { false }
+            do {
+                try await confirmOSSUploadDestination(versioning: status) { true }
+                XCTFail("Expected a destination conflict")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, appText("目标对象已存在。"))
+            }
+            do {
+                try await confirmOSSUploadDestination(versioning: status) {
+                    throw BrowserError.message("HTTP 403")
+                }
+                XCTFail("A failed HEAD cannot mean that the object is absent")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "HTTP 403")
+            }
+        }
+    }
+
     @MainActor
     func testMultipartUploadResumesFromDurableReceipt() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

@@ -239,7 +239,6 @@
 "WebKit 无法生成内容规则。" = "WebKit could not create content rules.";
 "下载失败。请检查访问权限、网络和本机存储空间。" = "Download failed. Check permissions, the network, and available storage.";
 "下载失败。请检查访问权限、网络和目标目录。" = "Download failed. Check permissions, the network, and the destination folder.";
-"创建目录失败。请检查是否已存在同名目录或缺少写入权限。" = "Could not create the folder. Check for a matching name or missing write permission.";
 "原账号或连接设置已变更，无法继续上传。" = "The original account or connection settings changed. The upload cannot resume.";
 "备份包含未知的存储类型。" = "The backup contains an unknown storage type.";
 "备份文件超过大小上限。" = "The backup exceeds the size limit.";
@@ -352,3 +351,11 @@
 "自定义元数据键无效或重复" = "Invalid or duplicate custom metadata key";
 "响应头不能含控制字符" = "Header values cannot contain control characters";
 "此对象不支持编辑元数据" = "Metadata editing is unavailable for this object";
+"创建目录失败" = "Could not create folder";
+"此存储服务不支持创建目录。" = "This storage provider does not support creating folders.";
+"无法读取 Bucket 的版本状态，请检查 oss:GetBucketVersioning 权限。" = "Could not read bucket versioning. Check the oss:GetBucketVersioning permission.";
+"无法确认 Bucket 的版本状态。" = "Could not verify the bucket versioning state.";
+"同名目录标记已存在。" = "A folder marker with this name already exists.";
+"写入目录标记失败。" = "Could not write the folder marker.";
+"无法确认目标对象是否存在。" = "Could not determine whether the destination object exists.";
+"目标对象已存在。" = "The destination object already exists.";

@@ -385,10 +385,12 @@ final class UploadQueue {
             return
         }
         let allowsOverwrite = record.allowsOverwrite == true && storage is OssStorage
-        if !allowsOverwrite { try await storage.validateNonOverwritingWrites(bucket: record.target.bucket) }
         let staged = try await stageUploadPart(file, offset: 0, length: record.size)
         defer { try? FileManager.default.removeItem(at: staged) }
         try validateSource(file, record: record)
+        if !allowsOverwrite, let oss = storage as? OssStorage {
+            try await oss.validateUploadDestination(bucket: record.target.bucket, key: record.target.key)
+        }
         #if os(macOS)
         if let oss = storage as? OssStorage {
             let requestID = beginUploadProgress(for: record.id)

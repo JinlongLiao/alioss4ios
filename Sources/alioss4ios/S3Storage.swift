@@ -202,6 +202,24 @@ struct S3Storage: ObjectStorage, MultipartStorage {
         return textEditETag(updated.eTag)
     }
 
+    /// 直接提交零字节目录标记，并让服务端原子拒绝已存在的目标。
+    func createDirectoryMarker(bucket: StorageBucket, key: String) async throws {
+        try Task.checkCancellation()
+        var config = try makeConfig(bucket)
+        config.httpInterceptorProviders.append(DirectoryMarkerSigning())
+        do {
+            _ = try await S3Client(config: config).putObject(input: PutObjectInput(
+                body: .data(Data()), bucket: bucket.name, contentLength: 0, ifNoneMatch: "*", key: key
+            ))
+        } catch let error as HTTPError {
+            let status = error.httpResponse.statusCode.rawValue
+            let context = status == 412 ? appText("同名目录标记已存在。") : appText("写入目录标记失败。")
+            let details = [context, "HTTP \(status)", String(describing: type(of: error)),
+                           error.httpResponse.headers.value(for: "x-amz-request-id")].compactMap { $0 }
+            throw BrowserError.message(details.joined(separator: " · "))
+        }
+    }
+
     /// 让 SDK 从文件流计算签名和发送正文，避免拆出请求后与实际数据大小不一致。
     func uploadObject(bucket: StorageBucket, key: String, file: URL) async throws {
         let handle = try FileHandle(forReadingFrom: file)
@@ -328,5 +346,26 @@ private struct ConditionalUploadHeader<Input, Output>: Interceptor {
         let builder = context.getRequest().toBuilder()
         builder.updateHeader(name: "If-None-Match", value: "*")
         context.updateRequest(updated: builder.build())
+    }
+}
+
+/// Smithy 的端点拼接会删除尾部斜杠，目录标记在签名前恢复它。
+private struct DirectoryMarkerSigning: HttpInterceptorProvider {
+    func create<InputType, OutputType>() -> any Interceptor<InputType, OutputType, HTTPRequest, HTTPResponse> {
+        DirectoryMarkerPath<InputType, OutputType>()
+    }
+}
+
+/// 只作用于目录创建请求，确保签名和发送使用同一个包含斜杠的对象 key。
+private struct DirectoryMarkerPath<Input, Output>: Interceptor {
+    typealias InputType = Input
+    typealias OutputType = Output
+    typealias RequestType = HTTPRequest
+    typealias ResponseType = HTTPResponse
+
+    func modifyBeforeSigning(context: some MutableRequest<Input, HTTPRequest>) async throws {
+        let request = context.getRequest()
+        guard !request.path.hasSuffix("/") else { return }
+        context.updateRequest(updated: request.toBuilder().withPath(request.path + "/").build())
     }
 }

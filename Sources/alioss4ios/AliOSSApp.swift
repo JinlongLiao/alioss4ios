@@ -1449,16 +1449,15 @@ private struct BrowserView: View {
         let generation = refreshID
         mutationTask = Task {
             defer { mutationTask = nil }
-            let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: file) }
             do {
-                try Data().write(to: file, options: .withoutOverwriting)
-                try await storage.uploadObject(bucket: selectedBucket, key: key, file: file)
+                try await storage.createDirectoryMarker(bucket: selectedBucket, key: key)
                 await DirectoryCache.shared.invalidate(profile: profile.id)
                 if generation == refreshID { reloadDirectory() }
+            } catch is CancellationError {
+                // 用户取消后不显示失败提示。
             } catch {
                 if generation == refreshID {
-                    notice = appText("创建目录失败。请检查是否已存在同名目录或缺少写入权限。")
+                    notice = appText("创建目录失败") + " · " + error.localizedDescription
                 }
             }
         }

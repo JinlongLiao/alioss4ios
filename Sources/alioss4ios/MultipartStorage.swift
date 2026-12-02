@@ -46,9 +46,11 @@ extension OssStorage: BackgroundUploadSigning {
     }
 
 
-    /// 普通上传先检查 Bucket 版本控制。明确确认覆盖后直接申请上传 ID。
+    /// 申请上传 ID 前检查名称冲突；明确确认覆盖时直接申请。
     func beginMultipartUpload(target: UploadTarget) async throws -> String {
-        if target.allowsOverwrite != true { try await validateNonOverwritingWrites(bucket: target.bucket) }
+        if target.allowsOverwrite != true {
+            try await validateUploadDestination(bucket: target.bucket, key: target.key)
+        }
         let output = try await makeClient(target.bucket).initiateMultipartUpload(InitiateMultipartUploadRequest(
             bucket: target.bucket.name, key: target.key, forbidOverwrite: target.allowsOverwrite != true
         ))
@@ -78,9 +80,11 @@ extension OssStorage: BackgroundUploadSigning {
         return UploadPartReceipt(number: number, etag: etag)
     }
 
-    /// 合并时按任务授权设置覆盖策略，服务端返回目标对象 ETag 才报告成功。
+    /// 合并前按任务授权重新检查目标，收到目标 ETag 后报告成功。
     func completeMultipartUpload(target: UploadTarget, uploadID: String, parts: [UploadPartReceipt]) async throws {
-        if target.allowsOverwrite != true { try await validateNonOverwritingWrites(bucket: target.bucket) }
+        if target.allowsOverwrite != true {
+            try await validateUploadDestination(bucket: target.bucket, key: target.key)
+        }
         let output = try await makeClient(target.bucket).completeMultipartUpload(CompleteMultipartUploadRequest(
             bucket: target.bucket.name, key: target.key, forbidOverwrite: target.allowsOverwrite != true, uploadId: uploadID,
             completeMultipartUpload: CompleteMultipartUpload(

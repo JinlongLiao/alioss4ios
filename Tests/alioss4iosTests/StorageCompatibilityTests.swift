@@ -92,6 +92,21 @@ final class StorageCompatibilityTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), png)
     }
 
+    /// 新建空目录只发一条条件 PUT；如果标记已存在，显示服务端冲突和请求 ID。
+    func testS3DirectoryMarkerUsesEmptyConditionalPut() async throws {
+        let bucket = StorageBucket(name: "example-bucket")
+        let accepted = S3Storage(profile: makeProfile(provider: .s3), httpClient: DirectoryMarkerFixture(conflict: false))
+        try await accepted.createDirectoryMarker(bucket: bucket, key: "test/folder/")
+        let rejected = S3Storage(profile: makeProfile(provider: .s3), httpClient: DirectoryMarkerFixture(conflict: true))
+        do {
+            try await rejected.createDirectoryMarker(bucket: bucket, key: "test/folder/")
+            XCTFail("Expected PreconditionFailed")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 412"))
+            XCTAssertTrue(error.localizedDescription.contains("directory-test"))
+        }
+    }
+
     /// 经 SDK 传输层核对同名复制的条件与保留属性，并验证启用 ACL 时不能编辑。
     func testS3ObjectPropertiesConditionalCopyAndReadonlyACL() async throws {
         let bucket = StorageBucket(name: "example-bucket")
@@ -487,6 +502,24 @@ private struct TextReplacementFixture: HTTPClient {
             )
         }
         return HTTPResponse(headers: Headers(["ETag": "\"updated-tag\""]), statusCode: .ok)
+    }
+}
+
+/// 检查 SDK 的目录写入请求，模拟同名冲突且不允许无条件重试。
+private struct DirectoryMarkerFixture: HTTPClient {
+    let conflict: Bool
+
+    func send(request: HTTPRequest) async throws -> HTTPResponse {
+        XCTAssertEqual(request.method.rawValue.uppercased(), "PUT")
+        XCTAssertTrue((request.path.removingPercentEncoding ?? request.path).hasSuffix("/test/folder/"), request.path)
+        XCTAssertEqual(request.headers.value(for: "If-None-Match"), "*")
+        XCTAssertEqual(request.headers.value(for: "Content-Length"), "0")
+        if conflict {
+            return HTTPResponse(headers: Headers(["x-amz-request-id": "directory-test"]),
+                                body: .data(Data("<Error><Code>PreconditionFailed</Code></Error>".utf8)),
+                                statusCode: .preconditionFailed)
+        }
+        return HTTPResponse(headers: Headers(["ETag": "\"empty\""]), statusCode: .ok)
     }
 }
 
