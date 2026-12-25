@@ -143,6 +143,15 @@ final class StorageCompatibilityTests: XCTestCase {
         }
     }
 
+    /// 有下一页时，首屏空页和刷新中的部分结果都不能提前结束。
+    func testDirectoryRefreshPreservesLoadedRange() {
+        let sort = DirectoryOrdering.nameAscending
+        XCTAssertTrue(sort.needsMoreEntries(loaded: 0, minimum: 1, visited: 0, missingHighlight: false))
+        XCTAssertTrue(sort.needsMoreEntries(loaded: 10, minimum: 30, visited: 10, missingHighlight: false))
+        XCTAssertFalse(sort.needsMoreEntries(loaded: 30, minimum: 30, visited: 30, missingHighlight: false))
+        XCTAssertFalse(sort.needsMoreEntries(loaded: 30, minimum: 30, visited: 10_000, missingHighlight: true))
+    }
+
     /// 目录应跟随方向按名称排列，未知时间始终置后，同名项使用完整 key。
     func testDirectoryOrderingMatchesAndroidDirectionAndUnknownDates() {
         let old = Date(timeIntervalSince1970: 10)

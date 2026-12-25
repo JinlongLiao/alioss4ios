@@ -10,6 +10,17 @@ import AppKit
 import UIKit
 #endif
 
+/// 只在当前应用进程中传递源文件标识，切换目录或刷新后旧拖拽失效。
+private struct BrowserFileDrag: Codable, Transferable {
+    let generation: UUID
+    let id: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "io.github.jinlongliao.alioss4ios.browser-file"))
+            .visibility(.ownProcess)
+    }
+}
+
 /// 同一套 SwiftUI 导航可用于 Apple 平台，Mac 为首个交付目标。
 @main
 struct AliOSSApp: App {
@@ -205,6 +216,10 @@ private struct BrowserView: View {
     @State private var batchDestination = ""
     @State private var batchResult: String?
     @State private var pendingDelete: StorageObject?
+    /// 仅标记当前拖放悬停的目录，不改变多选状态。
+    @State private var dropFolderID: Data?
+    /// 松手后固定完整的目标 key，确认时不再从当前行重新拼接。
+    @State private var pendingDrop: (source: StorageObject, destination: String)?
     @State private var pendingMove: StorageObject?
     @State private var mutationTask: Task<Void, Never>?
     @State private var downloadTask: Task<Void, Never>?
@@ -261,7 +276,31 @@ private struct BrowserView: View {
         textPreviewLimitBytes > 0 ? textPreviewLimitBytes : legacyPreviewLimitMiB * 1024 * 1024
     }
 
-    var body: some View {
+    /// Mac 将一级切换放进标题栏，避免系统 TabView 在内容上方额外绘制灰色标签条。
+    @ViewBuilder
+    private var browserPages: some View {
+        #if os(macOS)
+        Group {
+            if selectedTab == .files {
+                fileBrowser
+            } else {
+                settingsPage
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("", selection: $selectedTab) {
+                    Text(appText("文件")).tag(BrowserTab.files)
+                    Text(appText("设置")).tag(BrowserTab.settings)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+        }
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .background { browserSurface.ignoresSafeArea() }
+        #else
         TabView(selection: $selectedTab) {
             fileBrowser
                 .tabItem { Label(appText("文件"), systemImage: "folder") }
@@ -270,6 +309,11 @@ private struct BrowserView: View {
                 .tabItem { Label(appText("设置"), systemImage: "gearshape") }
                 .tag(BrowserTab.settings)
         }
+        #endif
+    }
+
+    var body: some View {
+        browserPages
         .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) {
             importUploadFiles($0)
         }
@@ -290,6 +334,15 @@ private struct BrowserView: View {
             Button(appText("删除"), role: .destructive) { mutateObject(item, destination: nil) }
         } message: { item in
             Text(item.isDirectory ? "递归删除目录 \(item.key) 下的全部对象" : item.key)
+        }
+        .alert(appText("确认移动"), isPresented: Binding(
+            get: { pendingDrop != nil },
+            set: { if !$0 { pendingDrop = nil } }
+        ), presenting: pendingDrop) { drop in
+            Button(appText("确认移动")) { mutateObject(drop.source, destination: drop.destination) }
+            Button(appText("取消"), role: .cancel) {}
+        } message: { drop in
+            Text(verbatim: drop.source.key + "\n→\n" + drop.destination)
         }
         .sheet(item: $pendingMove) { item in
             MoveObjectView(
@@ -490,7 +543,7 @@ private struct BrowserView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                     }
-                    if objects.isEmpty && !loading && notice.isEmpty {
+                    if objects.isEmpty && cursor == nil && !loading && notice.isEmpty {
                         Text(appText("此目录为空"))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -828,7 +881,8 @@ private struct BrowserView: View {
                         LazyVStack {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 12)], spacing: 12) {
                                 ForEach(objects) { item in
-                                    objectCard(item)
+                                    draggableEntry(item) { objectCard(item) }
+                                        .onAppear { prefetchDirectoryPage(near: item) }
                                         .padding(12)
                                         .background(item.id == highlightedObject ? Color.accentColor.opacity(0.18) : .clear)
                                         .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: palette.cardRadius))
@@ -844,15 +898,20 @@ private struct BrowserView: View {
                         }
                     }
                 } else {
-                    List {
-                        ForEach(objects) { item in
-                            objectRow(item)
-                                .listRowBackground(item.id == highlightedObject ? Color.accentColor.opacity(0.12) : .clear)
+                    // 使用惰性行让每个文件夹独立接收拖放，避免 List 接管行级手势。
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(objects) { item in
+                                draggableEntry(item) { objectRow(item) }
+                                    .onAppear { prefetchDirectoryPage(near: item) }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 5)
+                                    .background(item.id == highlightedObject ? Color.accentColor.opacity(0.12) : .clear)
+                                    .overlay(alignment: .bottom) { Divider().padding(.leading, 16) }
+                            }
+                            nextPageButton.padding(.vertical, 8)
                         }
-                        nextPageButton.listRowBackground(Color.clear)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
                 }
             }
             .onChange(of: objects.count) { _, _ in
@@ -863,15 +922,21 @@ private struct BrowserView: View {
         }
     }
 
+    /// 接近末尾时提前加载，每个游标只自动请求一次。失败保留手动重试按钮。
+    private func prefetchDirectoryPage(near item: StorageObject? = nil) {
+        guard ordering == .nameAscending, !loading, let cursor, requestedPage == nil,
+              item == nil || objects.suffix(4).contains(where: { $0.id == item?.id }),
+              automaticallyRequestedPages.insert(cursor).inserted else { return }
+        requestedPage = cursor
+    }
+
     @ViewBuilder
     private var nextPageButton: some View {
         if let cursor, !loading {
             Button(appText("加载更多")) { requestedPage = cursor }
                 .id(cursor)
                 .onAppear {
-                    guard ordering == .nameAscending, self.cursor == cursor, requestedPage == nil,
-                          automaticallyRequestedPages.insert(cursor).inserted else { return }
-                    requestedPage = cursor
+                    if self.cursor == cursor { prefetchDirectoryPage() }
                 }
         }
     }
@@ -923,6 +988,62 @@ private struct BrowserView: View {
             Image(systemName: selectedObjectIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
+        }
+    }
+
+    /// 仅在拖放开始时的目录仍可见时处理移动。确认框和手工移动使用同一套写入保护。
+    private func acceptFileMove(_ id: Data, generation: UUID, into folder: StorageObject) -> Bool {
+        guard selectedTab == .files, generation == refreshID, mutationTask == nil, !selectingObjects,
+              folder.isDirectory, objects.contains(folder),
+              let source = objects.first(where: { $0.id == id && !$0.isDirectory }) else { return false }
+        let destination = folder.key + source.name
+        if confirmDestructiveOperations {
+            pendingDrop = (source, destination)
+        } else {
+            mutateObject(source, destination: destination)
+        }
+        return true
+    }
+
+    /// 旧目标的退出事件可能晚于新目标的进入，不能把后者的高亮清除。
+    private func highlightDropFolder(_ item: StorageObject, targeted: Bool) {
+        if targeted { dropFolderID = item.id }
+        else if dropFolderID == item.id { dropFolderID = nil }
+    }
+
+    /// Mac 主体区域由原生拖放视图接管，保留行尾菜单。iOS 使用长按拖放。
+    @ViewBuilder
+    private func draggableEntry<Content: View>(_ item: StorageObject, @ViewBuilder content: () -> Content) -> some View {
+        if selectingObjects || mutationTask != nil || (loading && cursor == nil) {
+            content()
+        } else {
+            #if os(macOS)
+            content()
+                .background(dropFolderID == item.id ? Color.accentColor.opacity(0.22) : .clear)
+                .overlay {
+                    MacFileDragArea(
+                        item: item, generation: refreshID,
+                        openItem: { openOrSelectObject(item) },
+                        moveFile: { acceptFileMove($0, generation: $1, into: item) },
+                        uploadFiles: { dropUploadFiles($0, into: item) },
+                        highlight: { highlightDropFolder(item, targeted: $0) }
+                    )
+                    .padding(.trailing, 44)
+                }
+            #else
+            if item.isDirectory {
+                content()
+                    .contentShape(Rectangle())
+                    .background(dropFolderID == item.id ? Color.accentColor.opacity(0.22) : .clear)
+                    .dropDestination(for: BrowserFileDrag.self) { files, _ in
+                        dropFolderID = nil
+                        guard files.count == 1, let drag = files.first else { return false }
+                        return acceptFileMove(drag.id, generation: drag.generation, into: item)
+                    } isTargeted: { highlightDropFolder(item, targeted: $0) }
+            } else {
+                content().draggable(BrowserFileDrag(generation: refreshID, id: item.id))
+            }
+            #endif
         }
     }
 
@@ -1022,6 +1143,10 @@ private struct BrowserView: View {
                 .frame(minWidth: 44, minHeight: 44)
         }
         .menuStyle(.borderlessButton)
+        #if os(macOS)
+        .menuIndicator(.hidden)
+        .frame(width: 44)
+        #endif
     }
 
     /// 设置与 Android 使用相同分组，账号管理和备份集中在设置页面。
@@ -1249,7 +1374,9 @@ private struct BrowserView: View {
     }
 
     /// 变更目录后停止上一代列表及链接请求。
-    private func reloadDirectory(syncPathDraft: Bool = false, keepingTextPreview: UUID? = nil) {
+    private func reloadDirectory(
+        syncPathDraft: Bool = false, keepingTextPreview: UUID? = nil, preserveRows: Bool = false
+    ) {
         previewTask?.cancel()
         previewURL = nil
         HTMLPreviewDocument = nil
@@ -1267,10 +1394,12 @@ private struct BrowserView: View {
         showsLinkOptions = false
         linkObject = nil
         clearShareLinkTask()
-        objects = []
+        dropFolderID = nil
+        pendingDrop = nil
+        if !preserveRows { objects = [] }
         cursor = nil
         notice = ""
-        loading = false
+        loading = profile != nil
         if syncPathDraft || !pathInputFocused { pathDraft = prefix }
         if syncPathDraft { pathInputFocused = false }
         refreshID = UUID()
@@ -1282,7 +1411,7 @@ private struct BrowserView: View {
         let generation = refreshID
         Task {
             await DirectoryCache.shared.invalidate(profile: profile.id)
-            if generation == refreshID { reloadDirectory(keepingTextPreview: keepingTextPreview) }
+            if generation == refreshID { reloadDirectory(keepingTextPreview: keepingTextPreview, preserveRows: true) }
         }
     }
 
@@ -1340,24 +1469,22 @@ private struct BrowserView: View {
                 var visitedCount = 0
                 var entries = token == nil ? [] : objects
                 var known = Set(entries.map(\.id))
+                // 只把缓存用作首屏预览。续页始终沿用本轮网络返回的游标。
+                let cacheKey = DirectoryCacheKey(
+                    bucket: selectedBucket, prefix: requestedPrefix, cursor: nil, pageSize: currentPageSize
+                )
+                if token == nil, objects.isEmpty,
+                   let cached = await DirectoryCache.shared.load(StoragePage.self, profile: profile.id, key: cacheKey),
+                   !sort.requiresCompleteDirectory || cached.next == nil {
+                    guard !Task.isCancelled, generation == refreshID else { return }
+                    objects = cached.objects.sorted(by: sort.precedes)
+                }
+                let minimumCount = token == nil ? max(1, objects.count) : entries.count + 1
                 repeat {
-                    let cacheKey = DirectoryCacheKey(
-                        bucket: selectedBucket, prefix: requestedPrefix, cursor: next, pageSize: currentPageSize
+                    let page = try await storage.listObjects(
+                        bucket: selectedBucket, prefix: requestedPrefix, cursor: next,
+                        delimiter: "/", pageSize: min(1_000, max(currentPageSize, minimumCount - entries.count))
                     )
-                    let page: StoragePage
-                    if let cached = await DirectoryCache.shared.load(
-                        StoragePage.self, profile: profile.id, key: cacheKey
-                    ) {
-                        page = cached
-                    } else {
-                        page = try await storage.listObjects(
-                            bucket: selectedBucket, prefix: requestedPrefix, cursor: next,
-                            delimiter: "/", pageSize: currentPageSize
-                        )
-                        if !Task.isCancelled, generation == refreshID {
-                            await DirectoryCache.shared.store(page, profile: profile.id, key: cacheKey)
-                        }
-                    }
                     guard !Task.isCancelled, generation == refreshID else { return }
                     visitedCount += page.objects.count
                     let nextPage = page.next.flatMap { $0.isEmpty ? nil : $0 }
@@ -1366,19 +1493,24 @@ private struct BrowserView: View {
                         return
                     }
                     if let nextPage, nextPage == next || !seenTokens.insert(nextPage).inserted ||
-                        (page.objects.isEmpty && sort.requiresCompleteDirectory) {
+                        seenTokens.count > 1_000 || (page.objects.isEmpty && sort.requiresCompleteDirectory) {
                         notice = appText("存储服务返回的分页异常，请刷新重试。")
                         return
                     }
                     entries += page.objects.filter { known.insert($0.id).inserted }
                     next = nextPage
-                    if !sort.requiresCompleteDirectory,
-                       highlightedObject.map({ known.contains($0) }) != false { break }
-                    // 文件跳转只扫描有限页；保留续页令牌，用户仍可按名称继续浏览。
-                } while next != nil && (sort.requiresCompleteDirectory ||
-                    visitedCount < DirectoryOrdering.completeDirectoryLimit)
+                } while next != nil && sort.needsMoreEntries(
+                    loaded: entries.count, minimum: minimumCount, visited: visitedCount,
+                    missingHighlight: highlightedObject.map { !known.contains($0) } ?? false
+                )
                 objects = entries.sorted(by: sort.precedes)
                 cursor = next
+                // 缓存预览限制在一次最大请求范围，避免长列表每次追加都重写全量元数据。
+                if entries.count <= 1_000 || sort.requiresCompleteDirectory {
+                    await DirectoryCache.shared.store(
+                        StoragePage(objects: objects, next: next), profile: profile.id, key: cacheKey
+                    )
+                }
             } else {
                 let cacheKey = DirectoryCacheKey.bucketListing
                 let result: [StorageBucket]
@@ -1417,12 +1549,13 @@ private struct BrowserView: View {
     }
 
     #if os(macOS)
-    /// 松手时捕获账号、Bucket 与目录。网页 URL 不属于本地上传来源。
-    private func dropUploadFiles(_ urls: [URL]) -> Bool {
+    /// Finder 拖到文件夹使用它的完整前缀，空白区域仍上传到当前目录。目标失效时不回退。
+    private func dropUploadFiles(_ urls: [URL], into folder: StorageObject? = nil) -> Bool {
         guard selectedTab == .files, let profile, let selectedBucket else { return false }
+        if let folder, !folder.isDirectory || !objects.contains(folder) { return false }
         let files = urls.filter(\.isFileURL)
         guard !files.isEmpty else { return false }
-        enqueueUploadFiles(files, to: (profile, selectedBucket, prefix))
+        enqueueUploadFiles(files, to: (profile, selectedBucket, folder?.key ?? prefix))
         return true
     }
     #endif
@@ -1452,7 +1585,7 @@ private struct BrowserView: View {
             do {
                 try await storage.createDirectoryMarker(bucket: selectedBucket, key: key)
                 await DirectoryCache.shared.invalidate(profile: profile.id)
-                if generation == refreshID { reloadDirectory() }
+                if generation == refreshID { reloadDirectory(preserveRows: true) }
             } catch is CancellationError {
                 // 用户取消后不显示失败提示。
             } catch {
@@ -1509,7 +1642,7 @@ private struct BrowserView: View {
                 }
             }
             await DirectoryCache.shared.invalidate(profile: profile.id)
-            if generation == refreshID { reloadDirectory() }
+            if generation == refreshID { reloadDirectory(preserveRows: true) }
             let summary = String(format: appText("已完成 %d/%d 项。"), completed, items.count)
             batchResult = failure.map { summary + " " + $0 } ?? summary
         }
@@ -1526,11 +1659,11 @@ private struct BrowserView: View {
                     storage: storage, bucket: selectedBucket, source: item, destination: destination
                 )
                 await DirectoryCache.shared.invalidate(profile: profile.id)
-                if generation == refreshID { reloadDirectory() }
+                if generation == refreshID { reloadDirectory(preserveRows: true) }
             } catch {
                 await DirectoryCache.shared.invalidate(profile: profile.id)
                 if generation == refreshID {
-                    reloadDirectory()
+                    reloadDirectory(preserveRows: true)
                     notice = (error as? LocalizedError)?.errorDescription
                         ?? appText("操作失败，请刷新确认远端对象状态。")
                 }

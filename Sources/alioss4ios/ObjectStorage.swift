@@ -82,7 +82,6 @@ protocol ObjectStorage {
     func createDirectoryMarker(bucket: StorageBucket, key: String) async throws
     func uploadObject(bucket: StorageBucket, key: String, file: URL) async throws
     func deleteObject(bucket: StorageBucket, key: String, etag: String?) async throws
-    func validateNonOverwritingWrites(bucket: StorageBucket) async throws
     func copyObject(bucket: StorageBucket, source: StorageObject, destination: String) async throws
     func signDownload(bucket: StorageBucket, key: String, expiry: TimeInterval) async throws -> URL
 }
@@ -139,8 +138,6 @@ extension ObjectStorage {
     func createDirectoryMarker(bucket: StorageBucket, key: String) async throws {
         throw BrowserError.message(appText("此存储服务不支持创建目录。"))
     }
-
-    func validateNonOverwritingWrites(bucket: StorageBucket) async throws {}
 }
 
 /// 使用 OSS SDK 列举对象并生成下载地址，跨地域 Bucket 采用服务端提供的路由。
@@ -409,32 +406,34 @@ struct OssStorage: ObjectStorage, MultipartStorage {
             throw ossRequestFailure(error, context: context)
         }
         try await confirmOSSUploadDestination(versioning: status) {
-            do {
-                _ = try await client.headObject(HeadObjectRequest(bucket: bucket.name, key: key))
-                return true
-            } catch let error as ServerError where error.statusCode == 404 &&
-                ["NoSuchKey", "NotFound", "BadErrorResponse"].contains(error.code) {
-                // HEAD 对不存在的对象可能只有状态码。上一步已确认 Bucket 可查询。
-                return false
-            } catch let error as ServerError {
-                throw ossRequestFailure(error, context: appText("无法确认目标对象是否存在。"))
-            }
+            try await ossTargetExists(client: client, bucket: bucket, key: key)
         }
     }
 
-    /// 一次移动开始前确认 OSS 版本设置。启用或暂停版本控制时，服务端忽略禁止覆盖条件。
-    func validateNonOverwritingWrites(bucket: StorageBucket) async throws {
-        let versioning = try await makeClient(bucket).getBucketVersioning(
-            GetBucketVersioningRequest(bucket: bucket.name)
-        )
-        guard versioning.versioningConfiguration?.status?.isEmpty != false else {
-            throw BrowserError.message(appText("此 OSS Bucket 的版本状态不支持禁止覆盖写入。"))
+    /// 按完整对象名判断冲突。只有明确的对象不存在响应才允许继续。
+    private func ossTargetExists(client: Client, bucket: StorageBucket, key: String) async throws -> Bool {
+        do {
+            _ = try await client.headObject(HeadObjectRequest(bucket: bucket.name, key: key))
+            return true
+        } catch let error as ServerError where error.statusCode == 404 &&
+            ["NoSuchKey", "NotFound", "BadErrorResponse"].contains(error.code) {
+            // HEAD 对不存在的对象可能只有状态码。其他错误一律阻止写入。
+            return false
+        } catch let error as ServerError {
+            throw ossRequestFailure(error, context: appText("无法确认目标对象是否存在。"))
         }
     }
 
-    /// 启用禁止覆盖条件，收到目标 ETag 后才报告复制完成。
+    /// 启用或暂停版本控制时 OSS 忽略防覆盖头，复制前逐项核对目标，检查与复制之间仍有并发窗口。
+    /// 未版本化的 Bucket 仍由服务端原子防覆盖。只有返回 ETag 后才允许上层删除源对象。
+    /// - SeeAlso: https://www.alibabacloud.com/help/en/oss/developer-reference/copyobject
     func copyObject(bucket: StorageBucket, source: StorageObject, destination: String) async throws {
-        let result = try await makeClient(bucket).copyObject(CopyObjectRequest(
+        let client = makeClient(bucket)
+        if try await ossTargetExists(client: client, bucket: bucket, key: destination) {
+            throw BrowserError.message(appText("目标对象已存在。"))
+        }
+        try Task.checkCancellation()
+        let result = try await client.copyObject(CopyObjectRequest(
             bucket: bucket.name, key: destination, sourceBucket: bucket.name,
             sourceKey: source.key, forbidOverwrite: true, copySourceIfMatch: source.etag
         ))

@@ -12,7 +12,8 @@ struct ObjectMutationFailure: LocalizedError {
     let underlying: Error
 
     var errorDescription: String? {
-        let remaining = copied ? "此对象已确认复制，源对象仍需核对。" : "请检查权限、同名冲突和对象状态。"
+        let reason = (underlying as? BrowserError)?.errorDescription ?? "请检查权限、同名冲突和对象状态。"
+        let remaining = copied ? "此对象已确认复制，源对象仍需核对。" : reason
         return "已完成 \(completed)/\(total)，在 \(key) 停止。\(remaining)"
     }
 }
@@ -49,7 +50,6 @@ enum ObjectMutations {
         if let unidentified = entries.first(where: { $0.etag?.isEmpty != false }) {
             throw BrowserError.message(String(format: appText("对象 %@ 缺少 ETag，请刷新后重试。"), unidentified.key))
         }
-        if targets != nil { try await storage.validateNonOverwritingWrites(bucket: bucket) }
         var completed = 0
         for (index, item) in entries.enumerated() {
             var copied = false

@@ -122,6 +122,11 @@ enum DirectoryOrdering: String, CaseIterable, Identifiable {
             (visitedCount == Self.completeDirectoryLimit && hasNextPage))
     }
 
+    /// 有续页时，跳过被过滤的空页或重复项，刷新补足原可见范围。文件定位仍限制扫描量。
+    func needsMoreEntries(loaded: Int, minimum: Int, visited: Int, missingHighlight: Bool) -> Bool {
+        requiresCompleteDirectory || loaded < minimum || (missingHighlight && visited < Self.completeDirectoryLimit)
+    }
+
     /// 目录按名称排列；文件的未知修改时间在两个方向上都位于末尾。
     func precedes(_ left: StorageObject, _ right: StorageObject) -> Bool {
         if left.isDirectory != right.isDirectory { return left.isDirectory }

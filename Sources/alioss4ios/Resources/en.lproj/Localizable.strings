@@ -292,7 +292,6 @@
 "服务未确认后台分片完成。" = "The server did not confirm the background upload.";
 "服务返回了超出目录范围的对象。" = "The server returned objects outside the selected folder.";
 "服务返回了重复的分页游标，未开始写入。" = "The server returned a repeated page cursor. Writing did not start.";
-"此 OSS Bucket 的版本状态不支持禁止覆盖写入。" = "The versioning state of this OSS bucket does not support overwrite protection.";
 "源对象与目标对象相同。" = "The source and destination objects are the same.";
 "目录包含超过 10000 个对象，请分批操作。" = "The folder contains more than 10,000 objects. Process it in batches.";
 "目录已不存在或已为空，请刷新。" = "The folder is missing or empty. Refresh to continue.";
