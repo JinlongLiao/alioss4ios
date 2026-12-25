@@ -83,6 +83,11 @@ final class UploadQueue {
         return progress.bytesPerSecond
     }
 
+    /// 有明显速差时只提高落后请求的调度优先级，不暂停其他文件，也不重传未确认的分片。
+    static func uploadPriority(rate: Int, fastest: Int) -> Float {
+        fastest > 0 && rate < fastest / 4 ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+    }
+
     /// 立即尝试使用新增名额，降低并发时自然等待正在上传的文件。
     func setUploadConcurrency(_ value: Int) {
         concurrency = min(3, max(1, value))
@@ -558,6 +563,12 @@ final class UploadQueue {
             progress.bytesPerSecond = Int(Double(progress.sampleBytes) / elapsed)
             progress.sampleBytes = 0
             progress.sampleTime = now
+            #if os(iOS)
+            // 仅在采样窗口结束时比较活跃请求，避免每个进度回调都修改系统任务。
+            transferProgress[recordID] = progress
+            BackgroundPartTransfer.shared.balanceUploadPriorities { uploadBytesPerSecond(for: $0) }
+            return
+            #endif
         }
         transferProgress[recordID] = progress
     }

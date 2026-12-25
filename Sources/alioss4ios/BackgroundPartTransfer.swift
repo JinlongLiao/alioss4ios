@@ -34,9 +34,23 @@ final class BackgroundPartTransfer: NSObject, URLSessionTaskDelegate {
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
         configuration.sessionSendsLaunchEvents = true
+        configuration.isDiscretionary = false
         configuration.timeoutIntervalForResource = 3600
         return URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
     }()
+
+    /// 系统仍决定实际带宽。只比较当前正在发数据的文件，忽略已经发完、等待响应的请求。
+    func balanceUploadPriorities(rate: (UUID) -> Int) {
+        let sending = pending.filter { _, transfer in
+            transfer.task.countOfBytesSent < transfer.task.countOfBytesExpectedToSend
+                || transfer.task.countOfBytesExpectedToSend < 0
+        }
+        let fastest = sending.keys.map(rate).max() ?? 0
+        for (id, transfer) in sending {
+            let priority = UploadQueue.uploadPriority(rate: rate(id), fastest: fastest)
+            if transfer.task.priority != priority { transfer.task.priority = priority }
+        }
+    }
 
     func hasInFlightPart(for id: UUID) -> Bool { pending[id] != nil }
 

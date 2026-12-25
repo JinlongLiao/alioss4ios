@@ -83,6 +83,16 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(eventsAfterRejection, events)
     }
 
+    /// 只有同批明显落后的文件获得优先级，恢复正常或单独上传后不继续提权。
+    @MainActor
+    func testSlowUploadPriorityRecovers() {
+        let fast = 32 * 1024 * 1024
+        XCTAssertEqual(UploadQueue.uploadPriority(rate: 300 * 1024, fastest: fast), URLSessionTask.highPriority)
+        XCTAssertEqual(UploadQueue.uploadPriority(rate: 0, fastest: fast), URLSessionTask.highPriority)
+        XCTAssertEqual(UploadQueue.uploadPriority(rate: fast / 2, fastest: fast), URLSessionTask.defaultPriority)
+        XCTAssertEqual(UploadQueue.uploadPriority(rate: 0, fastest: 0), URLSessionTask.defaultPriority)
+    }
+
     /// 在字节、KiB、MiB 与 GiB 边界切换上传网速的显示单位。
     func testUploadSpeedUsesBinaryRateUnits() {
         let examples = [
